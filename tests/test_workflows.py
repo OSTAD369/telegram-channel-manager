@@ -18,6 +18,8 @@ class PostWorkflows(unittest.IsolatedAsyncioTestCase):
         self.owner = NS(id=101, first_name="Owner", username=None, last_name=None)
         self.writer = NS(id=102, first_name="Writer", username=None, last_name=None)
         bot.register_or_update_user(self.writer)
+        bot.set_language(self.owner.id, "fa")
+        bot.set_language(self.writer.id, "fa")
         with bot.db_session() as con:
             self.channel = con.execute(
                 "INSERT INTO channels(chat_id, title, owner_id, created_at) VALUES(?, ?, ?, ?)",
@@ -236,3 +238,90 @@ class PostWorkflows(unittest.IsolatedAsyncioTestCase):
             bot.restore_database_from_file(str(fake), self.owner.id)
         with bot.db_session() as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM channels").fetchone()[0], 1)
+
+    async def test_start_requires_language_and_settings_persist(self):
+        guest = NS(id=104, first_name="Guest", username=None, last_name=None)
+        message = NS(reply_text=AsyncMock())
+        context = NS(bot=self.context.bot, args=[], user_data={})
+        await bot.cmd_start(NS(effective_user=guest, effective_message=message), context)
+        keyboard = message.reply_text.call_args.kwargs["reply_markup"]
+        offered = {button.callback_data.removeprefix("lang:set:")
+                   for row in keyboard.inline_keyboard for button in row}
+        self.assertEqual(offered, set(bot.LANGUAGES))
+        self.assertIsNone(bot.get_language(guest.id))
+        await self.callback(guest, "lang:set:en")
+        self.assertEqual(bot.get_language(guest.id), "en")
+        await self.callback(guest, "lang:set:fake")
+        self.assertEqual(bot.get_language(guest.id), "en")
+        await self.callback(guest, "lang:set:ar")
+        self.assertEqual(bot.get_language(guest.id), "ar")
+        self.assertEqual(bot.get_language(self.owner.id), "fa")
+        self.assertEqual(bot.current_language.get(), "fa")
+
+    def test_localized_template_preserves_dynamic_values(self):
+        for lang in bot.LANGUAGES:
+            token = bot.current_language.set(lang)
+            try:
+                result = bot.tr("52", "📢 عضویت در «{0}»", "کانال_A&B")
+                self.assertIn("کانال_A&B", result, lang)
+                menu = bot.main_menu_keyboard(self.owner.id)
+                self.assertEqual(menu.inline_keyboard[-1][0].callback_data, "lang:menu")
+            finally:
+                bot.current_language.reset(token)
+
+    def test_backup_restore_recreates_language_table_in_old_backup(self):
+        backup_dir = str(Path(bot.DB_PATH).parent)
+        with patch.object(bot, "BACKUP_DIR", backup_dir):
+            info = bot.create_online_backup(self.owner.id)
+            import sqlite3
+            with closing(sqlite3.connect(info["path"])) as old:
+                old.execute("DROP TABLE user_languages")
+                old.commit()
+            bot.restore_database_from_file(info["path"], self.owner.id)
+        self.assertIsNone(bot.get_language(self.owner.id))
+        bot.set_language(self.owner.id, "en")
+        self.assertEqual(bot.get_language(self.owner.id), "en")
+
+    def test_log_filter_redacts_owner_and_token_from_messages_and_errors(self):
+        import logging
+        test_value = "synthetic-token-for-test"
+        error = RuntimeError(test_value)
+        record = logging.LogRecord("provider", logging.ERROR, __file__, 1, "owner %s: %s",
+                                   (self.owner.id, test_value), (RuntimeError, error, None))
+        with patch.object(bot, "TOKEN", test_value):
+            self.assertTrue(bot.PrivacyLogFilter().filter(record))
+        self.assertNotIn(test_value, record.getMessage())
+        self.assertIn("[redacted owner]", record.getMessage())
+        self.assertIsNone(record.exc_info)
+
+    async def test_owner_primary_sections_render_and_acknowledge_once(self):
+        sections = [
+            "m:home", "sowner:menu", "sowner:stats", "sowner:users:0", "sowner:channels:0",
+            "m:dash", "ch:list", f"ch:view:{self.channel}", f"wm:ch:{self.channel}",
+            f"sec:ch:{self.channel}", "sch:menu", "inb:list", "inb:cat:scheduled",
+            "inb:cat:pending", "inb:cat:received", "arc:list:0", "adm:channels",
+            "req:owner_inbox", "bc:menu", "gfjoin:menu", "btnm:menu", "bkp:menu",
+            "diag:menu", "diag:recent_audits", "hlp:menu", "hlp:roles", "hlp:schedule", "hlp:security",
+            "hlp:about", "lang:menu",
+        ]
+        for data in sections:
+            with self.subTest(callback=data):
+                query = await self.callback(self.owner, data)
+                query.answer.assert_awaited_once()
+                query.edit_message_text.assert_awaited_once()
+                self.assertNotIn("گزینه در منوی فعلی موجود نیست", query.edit_message_text.call_args.args[0])
+
+    def test_invalid_large_relative_date_and_bad_url_port(self):
+        self.assertIsNone(bot.parse_relative_or_scheduled_time("+999999999999d"))
+        self.assertIsNotNone(bot.parse_relative_or_scheduled_time("+2h"))
+        self.assertFalse(bot.validate_url("https://example.com:99999"))
+        self.assertTrue(bot.validate_url("https://example.com/?q=42"))
+
+    async def test_concurrent_callbacks_keep_user_languages_separate(self):
+        bot.set_language(self.owner.id, "en")
+        bot.set_language(self.writer.id, "ru")
+        owner, writer = await asyncio.gather(self.callback(self.owner, "m:home"),
+                                             self.callback(self.writer, "m:home"))
+        self.assertIn("Main menu", owner.edit_message_text.call_args.args[0])
+        self.assertIn("Главное меню", writer.edit_message_text.call_args.args[0])
+        self.assertEqual(bot.current_language.get(), "fa")

@@ -9,7 +9,7 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
         if ":" in raw and raw.split(":", 1)[0].lower() in ("owner", "admin"):
             kind, ident = raw.split(":", 1)
             if not ident.isdigit():
-                await msg.reply_text("❌ شناسه باید عددی باشد؛ نمونه: <code>owner:123456789</code> یا <code>admin:123456789</code>", parse_mode=ParseMode.HTML)
+                await msg.reply_text("❌ شناسه باید عددی باشد؛ نمونه: <code>owner:USER_ID</code> یا <code>admin:USER_ID</code>", parse_mode=ParseMode.HTML)
                 return True
             target_id = int(ident)
             with db_session() as con:

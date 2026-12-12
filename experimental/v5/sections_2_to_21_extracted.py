@@ -221,7 +221,7 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
             "لطفاً یکی از مشخصات زیر را برای معرفی کانال ارسال کنید:\n"
             "۱. <b>شناسه عددی کانال</b> (مثال: <code>-1001234567890</code>)\n"
             "۲. <b>یوزرنیم عمومی کانال</b> (مثال: <code>@mychannel</code>)\n"
-            "۳. <b>شناسه عددی مالک یا ادمین</b> (مثال: <code>owner:123456789</code>)",
+            "۳. <b>شناسه عددی مالک یا ادمین</b> (مثال: <code>owner:USER_ID</code>)",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[btn("⬅️ انصراف و بازگشت", "m:home")]]),
         )
@@ -234,7 +234,7 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
             "لطفاً یکی از موارد زیر را ارسال کنید:\n"
             "• شناسه عددی کانال (مثال: <code>-1001234567890</code>)\n"
             "• یوزرنیم عمومی کانال (مثال: <code>@mychannel</code>)\n"
-            "• شناسه عددی مالک کانال (مثال: <code>owner:123456789</code>)",
+            "• شناسه عددی مالک کانال (مثال: <code>owner:USER_ID</code>)",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[btn("⬅️ انصراف و بازگشت", "m:home")]]),
         )
@@ -2015,7 +2015,7 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
         await query.edit_message_text(
             "➕ <b>افزودن همکار جدید (ادمین یا نویسنده)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
             "لطفاً یکی از مشخصات کاربر مورد نظر را به این چت ارسال نمایید:\n"
-            "• <b>شناسه عددی تلگرام کاربر</b> (مثال: <code>123456789</code>)\n"
+            "• <b>شناسه عددی تلگرام کاربر</b> (مثال: <code>USER_ID</code>)\n"
             "• <b>یوزرنیم کاربر</b> (مثال: <code>@username</code>)\n"
             "• یا <b>فوروارد یک پیام</b> از کاربر به این ربات\n\n"
             "💡 <i>در مرحله بعد می‌توانید نقش (ادمین/نویسنده) و جزئیات دقیق دسترسی‌های او را تعیین فرمایید.</i>",

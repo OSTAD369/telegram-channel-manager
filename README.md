@@ -322,7 +322,13 @@ python scripts/build_download.py
 | `tests/` | تست‌های محلی جریان ساخت، تأیید و انتشار |
 | `scripts/build_download.py` | ساخت بسته نصب با فهرست مشخص فایل‌ها |
 
-کد منبع این ساختار در [تگ v4.0.1](https://github.com/OSTAD369/telegram-channel-manager/tree/v4.0.1) موجود است.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5c378e8fe0a26d9d0b1ded90a30f78da14b07ddad2a522c6110efd67b435c260 -->
+
+کد منبع این ساختار در [تگ v4.0.1](https://github.com/OSTAD369/telegram-channel-manager/tree/v4.0.1) موجود است. راهنمای قابلیت‌های جدید شاخه توسعه، از جمله انتخاب زبان، در [مستند توسعه](DEVELOPMENT.md) آمده است.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
