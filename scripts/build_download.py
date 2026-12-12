@@ -5,7 +5,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("bot.py", "requirements.txt", ".env.example", ".gitignore", "README.md")
+FILES = ("bot.py", "requirements.txt", ".env.example", ".gitignore", "README.md", "DEVELOPMENT.md", "SECURITY.md", "CHANGELOG.md")
 
 
 def main():

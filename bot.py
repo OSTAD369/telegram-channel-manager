@@ -103,7 +103,7 @@ try:
 except (TypeError, ValueError):
     OWNER_ID = 0
 
-BOT_VERSION = "4.0.2-dev"
+BOT_VERSION = "4.0.2"
 DEFAULT_TIMEZONE = "Asia/Tehran"
 
 # مسیرهای محلی ذخیره‌سازی داده‌ها و بکاپ
