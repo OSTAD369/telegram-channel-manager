@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+from contextlib import closing
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
@@ -117,3 +118,121 @@ class PostWorkflows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("با موفقیت", query.edit_message_text.call_args.args[0])
         with bot.db_session() as con:
             self.assertEqual(con.execute("SELECT status FROM posts WHERE id=?", (pid,)).fetchone()[0], "published")
+
+    async def callback(self, user, data, chat_type="private"):
+        class Query:
+            @property
+            def data(self):
+                return data
+
+        query = Query()
+        query.from_user = user
+        query.message = NS(chat=NS(type=chat_type), message_id=1, edit_reply_markup=AsyncMock())
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        await bot.callback_router(NS(callback_query=query), self.context)
+        return query
+
+    async def test_read_only_callback_navigates_after_channel_toggle(self):
+        query = await self.callback(self.owner, f"ch:toggle:{self.channel}")
+        query.edit_message_text.assert_awaited()
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT is_active FROM channels").fetchone()[0], 0)
+        group = await self.callback(self.owner, f"ch:toggle:{self.channel}", "group")
+        group.edit_message_text.assert_not_awaited()
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT is_active FROM channels").fetchone()[0], 0)
+
+    async def test_button_wizards_validate_and_render(self):
+        pid = await self.make_draft(self.writer)
+        await self.callback(self.writer, f"bb:add_url:{pid}")
+        state, args, _ = bot.get_user_state(self.writer.id)
+        await self.message(self.writer, state, args, "Open | invalid")
+        self.assertEqual(bot.get_user_state(self.writer.id)[0], state)
+        await self.message(self.writer, state, args, "Open | https://example.com")
+        await self.message(self.writer, "bb_wait_alert_btn", args, "Notice | Hello")
+        await self.message(self.writer, "bb_wait_copy_btn", args, "Copy | Code")
+        markup = bot.render_post_inline_keyboard(pid).inline_keyboard
+        self.assertEqual([row[0].text for row in markup], ["Open", "Notice", "Copy"])
+        self.assertEqual(markup[0][0].url, "https://example.com")
+        notification = await self.callback(self.writer, markup[1][0].callback_data, "channel")
+        self.assertEqual(notification.answer.call_args.kwargs["text"], "Hello")
+        await self.message(self.writer, "bb_wait_url_btn", {"post_id": pid + 10}, "X | https://example.org")
+        self.assertEqual(len(bot.render_post_inline_keyboard(pid).inline_keyboard), 3)
+
+    async def test_forwarded_inbox_is_private_and_converts_once(self):
+        msg = NS(text="A < B", reply_text=AsyncMock(), forward_origin=NS(
+            type="channel", chat=NS(id=-10009, title="Sender"), message_id=10,
+        ))
+        await bot.handle_private_message(NS(effective_user=self.writer, effective_message=msg), self.context)
+        msg.reply_text.assert_awaited_once()
+        with bot.db_session() as con:
+            row = con.execute("SELECT * FROM received_posts").fetchone()
+        self.assertEqual((row["user_id"], row["text_or_caption"]), (self.writer.id, "A &lt; B"))
+        await self.callback(self.owner, f"inb:convert:{row['id']}")
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 0)
+        await self.callback(self.writer, f"inb:convert:{row['id']}")
+        await self.callback(self.writer, f"inb:convert:{row['id']}")
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 1)
+
+    async def test_admin_review_requires_channel_owner(self):
+        with bot.db_session() as con:
+            rid = con.execute("INSERT INTO admin_requests(user_id,channel_id,created_at) VALUES(?,?,?)",
+                              (self.writer.id, self.channel, bot.now_utc_str())).lastrowid
+        await self.callback(self.writer, f"areq:appr:{rid}")
+        self.assertEqual(bot.get_user_channel_role(self.writer.id, self.channel), "writer")
+        await self.callback(self.owner, f"areq:appr:{rid}")
+        await self.callback(self.owner, f"areq:rej:{rid}")
+        self.assertEqual(bot.get_user_channel_role(self.writer.id, self.channel), "admin")
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT status FROM admin_requests").fetchone()[0], "approved")
+
+    async def test_broadcast_claim_and_forced_join(self):
+        await self.message(self.writer, "bc_wait_content", {"target_group": "all"}, "Denied")
+        await self.message(self.owner, "bc_wait_content", {"target_group": "writers"}, "News")
+        with bot.db_session() as con:
+            campaign_id = con.execute("SELECT id FROM broadcast_campaigns").fetchone()[0]
+        await asyncio.gather(*(bot.execute_global_broadcast(self.context.bot, campaign_id, self.owner.id) for _ in range(2)))
+        news = [call for call in self.context.bot.calls if call[2] == "News"]
+        self.assertEqual([call[1] for call in news], [self.writer.id])
+        await self.message(self.owner, "gfjoin_wait_info", {}, "Required | -100010101 | https://t.me/test_ch")
+        with patch.object(self.context.bot, "get_chat_member", AsyncMock(return_value=NS(status="left"))):
+            allowed, missing = await bot.check_user_global_forced_join(self.context.bot, self.writer.id)
+            self.assertFalse(allowed)
+            self.assertEqual(len(missing), 1)
+
+    async def test_stats_and_error_storage(self):
+        query = await self.callback(self.owner, f"ch:stats:{self.channel}")
+        self.assertIn("1250", query.edit_message_text.call_args.args[0])
+        secret = "private-credential-marker"
+        await bot.error_handler(None, NS(error=RuntimeError(secret)))
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT details FROM system_events").fetchone()[0], "RuntimeError")
+            self.assertEqual(con.execute("SELECT member_count FROM channel_snapshots").fetchone()[0], 1250)
+
+    async def test_delegated_writer_review_cannot_grant_admin(self):
+        helper = NS(id=103, first_name="Helper", username=None, last_name=None)
+        bot.register_or_update_user(helper)
+        now = bot.now_utc_str()
+        with bot.db_session() as con:
+            con.execute("""INSERT INTO channel_memberships
+                (user_id,channel_id,role,permissions_json,is_active,added_by,created_at,updated_at)
+                VALUES (?,?,'admin',?,1,?,?,?)""",
+                (helper.id, self.channel, json.dumps({"can_manage_writers": True}), self.owner.id, now, now))
+        checks = [f"adm:pick_role:{self.channel}:{self.writer.id}:admin",
+                  f"adm:promote_tg:{self.channel}:{self.writer.id}",
+                  f"wreq:owner_revoke:{self.channel}:{self.writer.id}"]
+        for data in checks:
+            self.assertFalse(bot.authorize_callback_action(data, helper.id)[0], data)
+
+    def test_restore_rejects_unrelated_valid_database(self):
+        import sqlite3
+        fake = Path(bot.DB_PATH).with_name("unrelated.db")
+        with closing(sqlite3.connect(fake)) as con:
+            con.execute("CREATE TABLE unrelated(value TEXT)")
+        with self.assertRaises(ValueError):
+            bot.restore_database_from_file(str(fake), self.owner.id)
+        with bot.db_session() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM channels").fetchone()[0], 1)

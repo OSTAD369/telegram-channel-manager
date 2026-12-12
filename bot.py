@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+from urllib.parse import urlsplit
 import secrets
 import sqlite3
 import sys
@@ -37,7 +38,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 import time
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from typing import Any, Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
@@ -410,11 +411,12 @@ def sanitize_html(text: str) -> str:
 
 def validate_url(url: str) -> bool:
     """اعتبارسنجی آدرس اینترنتی دکمه‌های شیشه‌ای"""
-    pattern = re.compile(
-        r"^(https?://|tg://)[a-zA-Z0-9.-]+(\:[0-9]+)?(/.*)?$",
-        re.IGNORECASE,
-    )
-    return bool(pattern.match(url.strip()))
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme in {"http", "https", "tg"} and bool(parsed.hostname)
+                and parsed.username is None and not any(ch.isspace() for ch in url))
+    except ValueError:
+        return False
 
 # =========================================================
 #             سیستم مدیریت پایگاه داده (SQLite)
@@ -422,9 +424,9 @@ def validate_url(url: str) -> bool:
 
 @contextmanager
 def db_session(db_file: Optional[str] = None):
+    """Open a SQLite transaction, enabling WAL and foreign keys before use."""
     if db_file is None:
         db_file = DB_PATH
-    """مدیریت ایمن اتصال و تراکنش پایگاه داده SQLite با قابلیت WAL و RowFactory"""
     con = sqlite3.connect(db_file, timeout=45.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
@@ -440,9 +442,9 @@ def db_session(db_file: Optional[str] = None):
         con.close()
 
 def init_database(db_file: Optional[str] = None) -> None:
+    """Create or migrate the SQLite schema and populate default settings."""
     if db_file is None:
         db_file = DB_PATH
-    """ایجاد ۳۵ جدول اصلی و شاخص‌های دیتابیس مطابق با استاندارد چندکاناله و چندنقشی"""
     with db_session(db_file) as con:
         con.executescript("""
         -- ۱. جدول تنظیمات سراسری سیستم
@@ -1076,11 +1078,13 @@ def has_channel_access(user_id: int, channel_id: int) -> bool:
     return bool(row)
 
 def get_post_channel_ids(post_id: int) -> List[int]:
+    """Return internal channel IDs selected as destinations for a post."""
     with db_session() as con:
         rows = con.execute("SELECT channel_id FROM post_targets WHERE post_id=? ORDER BY channel_id", (post_id,)).fetchall()
     return [int(r["channel_id"]) for r in rows]
 
 def get_user_channel_ids(user_id: int, permission: Optional[str] = None) -> List[int]:
+    """List active channels accessible to a user, optionally filtering by permission."""
     with db_session() as con:
         if is_super_owner(user_id):
             rows = con.execute("SELECT id FROM channels WHERE is_active=1").fetchall()
@@ -1108,7 +1112,7 @@ async def notify_channel_owners(bot, channel_ids: List[int], message_text: str, 
         try:
             await bot.send_message(chat_id=owner_id, text=message_text, parse_mode=ParseMode.HTML)
         except Exception as exc:
-            logger.warning("Could not notify channel owner %s: %s", owner_id, exc)
+            logger.warning("Could not notify a channel owner (%s)", type(exc).__name__)
             if OWNER_ID and owner_id != int(OWNER_ID):
                 try:
                     await bot.send_message(chat_id=OWNER_ID, text=f"⚠️ پیام زیر به مالک کانال <code>{owner_id}</code> تحویل نشد.\n\n{message_text}", parse_mode=ParseMode.HTML)
@@ -1270,7 +1274,7 @@ def btn(text: str, callback_data: Optional[str] = None, url: Optional[str] = Non
         return InlineKeyboardButton(text=text, web_app=WebAppInfo(url=web_app_url))
     cd = callback_data or ""
     if len(cd.encode("utf-8")) > TELEGRAM_CALLBACK_LIMIT:
-        logger.error("Rejected oversized callback_data (%s bytes): %r", len(cd.encode("utf-8")), cd)
+        logger.error("Rejected oversized callback_data (%s bytes)", len(cd.encode("utf-8")))
         raise ValueError("Telegram callback_data must not exceed 64 UTF-8 bytes")
     return InlineKeyboardButton(text=text, callback_data=cd)
 
@@ -1321,7 +1325,7 @@ def owner_menu_keyboard() -> InlineKeyboardMarkup:
 def super_owner_menu_keyboard() -> InlineKeyboardMarkup:
     """منوی عالی مالک سراسری کل سامانه (Super Owner)"""
     return InlineKeyboardMarkup([
-        [btn("📊 داشبورد و آمار کل", "m:dash"), btn("👑 پنل مالک سراسری", "su:menu")],
+        [btn("📊 داشبورد و آمار کل", "m:dash"), btn("👑 پنل مالک سراسری", "sowner:menu")],
         [btn("📢 تمام کانال‌های متصل", "ch:list"), btn("✍️ استودیوی ساخت پست", "cp:start")],
         [btn("🕒 زمان‌بندی و صف انتشار", "sch:menu"), btn("📥 صندوق ورودی محتوا", "inb:list")],
         [btn("📰 پست‌های قبلاً ارسال‌شده", "arc:list:0"), btn("👥 مدیران و نویسندگان", "adm:channels")],
@@ -1480,10 +1484,10 @@ async def verify_channel_and_get_info(bot, chat_ref: Union[int, str], requester_
             "can_pin": can_pin,
             "discussion_chat_id": getattr(chat, "linked_chat_id", None),
         }
-    except BadRequest as exc:
-        return {"ok": False, "error": f"خطای تلگرام: {str(exc)}"}
+    except BadRequest:
+        return {"ok": False, "error": "تلگرام کانال را پیدا نکرد یا دسترسی کافی نیست."}
     except Exception as exc:
-        return {"ok": False, "error": f"خطای پیش‌بینی نشده: {str(exc)}"}
+        return {"ok": False, "error": f"بررسی کانال ناموفق بود ({type(exc).__name__})."}
 
 def add_or_update_channel(info: Dict[str, Any], owner_id: int) -> int:
     """Create a channel only for its verified creator; updates never transfer ownership."""
@@ -1615,7 +1619,7 @@ async def reconcile_ownership_for_callback(bot, user_id: int, callback_data: str
     action = parts[1] if len(parts) > 1 else ""
     channel_ids = set()
     broad_views = {
-        "ch:list", "adm:channels", "req:owner_inbox", "m:dash", "sch:menu",
+        "ch:list", "ch:owner_list", "adm:channels", "req:owner_inbox", "m:dash", "sch:menu",
         "cp:start", "gst:my_channels", "inb:cat:scheduled", "inb:cat:immediate",
     }
     if callback_data in broad_views or (prefix == "arc" and action == "list"):
@@ -1625,6 +1629,8 @@ async def reconcile_ownership_for_callback(bot, user_id: int, callback_data: str
     elif prefix in ("ch", "wm", "sec", "adm") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
         channel_ids.add(int(parts[2]))
     elif prefix == "req" and action in ("list", "delegate_toggle") and len(parts) >= 3 and parts[2].isdigit():
+        channel_ids.add(int(parts[2]))
+    elif prefix == "wreq" and action in ("owner_delg", "owner_revoke") and len(parts) >= 3 and parts[2].isdigit():
         channel_ids.add(int(parts[2]))
     elif prefix in ("wreq", "areq", "wmreq") and len(parts) >= 3 and parts[2].isdigit():
         table = {"wreq": "writer_requests", "areq": "admin_requests", "wmreq": "watermark_change_requests"}[prefix]
@@ -1987,7 +1993,7 @@ async def publish_single_post_to_channel(
             try:
                 await bot.pin_chat_message(chat_id=chat_id, message_id=sent_message_id, disable_notification=silent)
             except Exception as exc:
-                logger.warning("Auto-pin failed for post %s in %s: %s", post_id, chat_id, exc)
+                logger.warning("Auto-pin failed for post %s (%s)", post_id, type(exc).__name__)
 
         # نگاشت شناسه پیام منتشرشده در جدول remote_message_map
         if sent_message_id:
@@ -2002,14 +2008,14 @@ async def publish_single_post_to_channel(
     except RetryAfter as exc:
         err_msg = f"Flood control: {exc.retry_after}s"
         return False, None, err_msg
-    except Forbidden as exc:
-        err_msg = f"ربات دسترسی ارسال پیام در این کانال را ندارد: {str(exc)}"
+    except Forbidden:
+        err_msg = "ربات دسترسی ارسال پیام در این کانال را ندارد."
         return False, None, err_msg
-    except BadRequest as exc:
-        err_msg = f"خطای درخواست تلگرام: {str(exc)}"
+    except BadRequest:
+        err_msg = "تلگرام درخواست انتشار را نپذیرفت."
         return False, None, err_msg
     except Exception as exc:
-        err_msg = f"خطای ناشناخته: {str(exc)}"
+        err_msg = f"خطای انتشار ({type(exc).__name__})."
         return False, None, err_msg
 
 async def execute_multi_channel_publish(bot, post_id: int, actor_id: Optional[int] = None) -> Dict[str, Any]:
@@ -2195,7 +2201,7 @@ async def scheduler_worker_loop(app: Application) -> None:
                             else:
                                 con.execute("UPDATE scheduled_posts SET status='failed', is_locked=0 WHERE id=?", (jid,))
                 except Exception as exc:
-                    logger.exception("Job %s crashed: %s", jid, exc)
+                    logger.error("Job %s failed (%s)", jid, type(exc).__name__)
                     with db_session() as con:
                         if retries + 1 < max_r:
                             next_try = (now_utc() + datetime.timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2206,7 +2212,7 @@ async def scheduler_worker_loop(app: Application) -> None:
                             con.execute("UPDATE posts SET status='failed', updated_at=? WHERE id=?", (now_utc_str(), pid))
 
         except Exception as exc:
-            logger.error("Scheduler worker loop encountered an error: %s", exc)
+            logger.error("Scheduler worker loop failed (%s)", type(exc).__name__)
 
         await asyncio.sleep(4)
 
@@ -2297,7 +2303,7 @@ async def handle_chat_member_guard(update: Update, context: ContextTypes.DEFAULT
                         )
                         demoted_in_tg = True
                     except Exception as exc:
-                        logger.error("Failed to auto-demote treasonous admin: %s", exc)
+                        logger.error("Automatic demotion failed (%s)", type(exc).__name__)
 
                 # ارسال هشدار امنیتی فوری به مالک کانال و سوپر اونر
                 alert_text = (
@@ -2354,6 +2360,10 @@ def restore_database_from_file(backup_file_path: str, admin_id: int) -> None:
         res = cur.fetchone()[0]
         if res != "ok":
             raise ValueError(f"فایل پشتیبان مخدوش یا ناقص است (خطای یکپارچگی: {res})")
+        tables = {row[0] for row in chk_con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"bot_users", "channels", "channel_memberships", "posts", "post_targets",
+                "scheduled_posts", "settings", "audit_logs"} <= tables:
+            raise ValueError("این فایل پشتیبان پایگاه داده ربات نیست.")
     finally:
         chk_con.close()
 
@@ -2389,8 +2399,12 @@ async def execute_global_broadcast(
 ) -> None:
     """ارسال همگانی پیام با فیلتر مخاطبان، مدیریت Rate Limit و ارسال گزارش نهایی"""
     with db_session() as con:
+        claimed = con.execute(
+            "UPDATE broadcast_campaigns SET status='sending' WHERE id=? AND created_by=? AND status='pending'",
+            (campaign_id, super_owner_id),
+        ).rowcount
         camp = con.execute("SELECT * FROM broadcast_campaigns WHERE id=?", (campaign_id,)).fetchone()
-    if not camp:
+    if not claimed:
         return
 
     target_group = camp["target_group"]
@@ -2411,15 +2425,18 @@ async def execute_global_broadcast(
             """, (OWNER_ID,)).fetchall()
         elif target_group == "writers":
             rows = con.execute("""
-                SELECT DISTINCT user_id FROM channel_memberships WHERE role='writer' AND is_active=1
+                SELECT DISTINCT cm.user_id FROM channel_memberships cm JOIN bot_users u ON u.user_id=cm.user_id
+                WHERE cm.role='writer' AND cm.is_active=1 AND u.is_banned=0
             """).fetchall()
         elif target_group == "admins":
             rows = con.execute("""
-                SELECT DISTINCT user_id FROM channel_memberships WHERE role='admin' AND is_active=1
+                SELECT DISTINCT cm.user_id FROM channel_memberships cm JOIN bot_users u ON u.user_id=cm.user_id
+                WHERE cm.role='admin' AND cm.is_active=1 AND u.is_banned=0
             """).fetchall()
         elif target_group == "owners":
             rows = con.execute("""
-                SELECT DISTINCT user_id FROM channel_memberships WHERE role='owner' AND is_active=1
+                SELECT DISTINCT cm.user_id FROM channel_memberships cm JOIN bot_users u ON u.user_id=cm.user_id
+                WHERE cm.role='owner' AND cm.is_active=1 AND u.is_banned=0
             """).fetchall()
         else:
             rows = con.execute("SELECT user_id FROM bot_users WHERE is_banned=0").fetchall()
@@ -2491,7 +2508,9 @@ async def check_user_global_forced_join(bot, user_id: int) -> Tuple[bool, List[D
     for ch in channels:
         try:
             m = await bot.get_chat_member(chat_id=ch["chat_id"], user_id=user_id)
-            if m.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
+            if m.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED) or (
+                m.status == ChatMemberStatus.RESTRICTED and not getattr(m, "is_member", False)
+            ):
                 not_joined.append(dict(ch))
         except Exception:
             not_joined.append(dict(ch))
@@ -2615,6 +2634,18 @@ async def show_compose_hub(target, post_id: int, user_id: int) -> None:
     else:
         await target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
 
+def add_post_button(post_id: int, kind: str, label: str, value: str) -> bool:
+    """Append a button only to an editable draft and enforce the total per-post limit."""
+    with db_session() as con:
+        return con.execute(
+            """INSERT INTO post_buttons(post_id, button_type, text, target_value, row_index, col_index)
+               SELECT ?, ?, ?, ?, COALESCE(MAX(row_index), -1) + 1, 0
+               FROM post_buttons WHERE post_id=?
+               HAVING COUNT(*) < ? AND EXISTS (SELECT 1 FROM posts WHERE id=? AND status='draft')""",
+            (post_id, kind, label, value, post_id, MAX_TOTAL_BUTTONS, post_id),
+        ).rowcount == 1
+
+
 async def show_button_builder_menu(target, post_id: int) -> None:
     """نمایش پنل مدیریت دکمه‌های شیشه‌ای زیر پست"""
     with db_session() as con:
@@ -2708,7 +2739,7 @@ async def send_post_preview_to_user(bot, user_id: int, post_id: int) -> None:
                 reply_markup=markup,
             )
     except Exception as exc:
-        await bot.send_message(chat_id=user_id, text=f"⚠️ خطا در تولید پیش‌نمایش: {str(exc)}")
+        await bot.send_message(chat_id=user_id, text=f"⚠️ پیش‌نمایش ساخته نشد ({type(exc).__name__}).")
 
 async def submit_post_for_owner_approval(bot, post_id: int, author_id: int) -> None:
     """ارسال کارت درخواست بررسی و تأیید پست نویسنده برای مالک کانال"""
@@ -2756,12 +2787,14 @@ async def submit_post_for_owner_approval(bot, post_id: int, author_id: int) -> N
         try:
             await bot.send_message(chat_id=oid, text=card_text, parse_mode=ParseMode.HTML, reply_markup=kb)
         except Exception as exc:
-            logger.warning("Failed to deliver approval card to owner %s: %s", oid, exc)
+            logger.warning("Could not deliver approval card (%s)", type(exc).__name__)
 
 def can_manage_channel_members(user_id: int, channel_id: int) -> bool:
+    """Check whether the user may manage some collaborators in this channel."""
     return is_channel_owner(user_id, channel_id) or has_channel_permission(user_id, channel_id, "can_manage_writers") or has_channel_permission(user_id, channel_id, "can_manage_admins")
 
 def can_review_writer_request(user_id: int, channel_id: int) -> bool:
+    """Check ownership or the explicit delegation for reviewing writers."""
     if is_channel_owner(user_id, channel_id):
         return True
     with db_session() as con:
@@ -2769,6 +2802,7 @@ def can_review_writer_request(user_id: int, channel_id: int) -> bool:
     return bool(row and row["delegate_writer_approvals"] and has_channel_permission(user_id, channel_id, "can_manage_writers"))
 
 def _post_author_and_channels(post_id: int):
+    """Read the post author and its destination channel IDs."""
     with db_session() as con:
         post = con.execute("SELECT author_id FROM posts WHERE id=?", (post_id,)).fetchone()
         targets = con.execute("SELECT channel_id FROM post_targets WHERE post_id=?", (post_id,)).fetchall()
@@ -2821,7 +2855,9 @@ def authorize_callback_action(data: str, user_id: int) -> Tuple[bool, str]:
         if prefix == "adm" and len(parts) >= 3 and parts[1] != "channels":
             cid = int(parts[2])
             action = parts[1]
-            if action in ("edit_perms", "tog_perm", "remove"):
+            if action in ("edit_perms", "tog_perm", "remove", "promote_tg") or (
+                action == "pick_role" and parts[-1] == "admin"
+            ):
                 return (is_channel_owner(user_id, cid), "تغییر یا حذف سطح دسترسی همکاران فقط در اختیار مالک کانال است.")
             return (can_manage_channel_members(user_id, cid), "شما مجوز مدیریت همکاران این کانال را ندارید.")
         if prefix == "req" and len(parts) >= 3 and parts[1] == "list":
@@ -2829,6 +2865,8 @@ def authorize_callback_action(data: str, user_id: int) -> Tuple[bool, str]:
             return (can_review_writer_request(user_id, cid), "شما مجوز مشاهده درخواست‌های این کانال را ندارید.")
         if prefix == "wreq" and len(parts) >= 3:
             req_id = int(parts[2])
+            if parts[1] in ("owner_delg", "owner_revoke"):
+                return is_channel_owner(user_id, req_id), "این گزینه فقط برای مالک کانال است."
             with db_session() as con:
                 req = con.execute("SELECT channel_id FROM writer_requests WHERE id=?", (req_id,)).fetchone()
             if not req:
@@ -3110,6 +3148,56 @@ async def _handle_callback_section_3(update, context, query, uid: int, data: str
     return False
 
 
+async def review_role_request(bot, query, uid: int, data: str) -> None:
+    """Review application roles without changing Telegram's own administrator rights."""
+    kind, action, raw_id = data.split(":")
+    request_id = int(raw_id)
+    table = "admin_requests" if kind == "areq" else "writer_requests"
+    with db_session() as con:
+        row = con.execute(f"SELECT * FROM {table} WHERE id=?", (request_id,)).fetchone()
+    allowed = row and (
+        is_channel_owner(uid, row["channel_id"]) if kind == "areq"
+        else can_review_writer_request(uid, row["channel_id"])
+    )
+    if not allowed:
+        await query.answer("مجوز بررسی این درخواست را ندارید.", show_alert=True)
+        return
+    if action == "view":
+        buttons = []
+        if row["status"] == "pending":
+            buttons.append([btn("✅ تأیید ادمینی", f"areq:appr:{request_id}"),
+                            btn("❌ رد درخواست", f"areq:rej:{request_id}")])
+        buttons.append([btn("⬅️ درخواست‌ها", "req:owner_inbox")])
+        await query.edit_message_text(f"درخواست ادمینی کاربر {row['user_id']}\n{row['note'] or 'بدون توضیح'}",
+                                      reply_markup=InlineKeyboardMarkup(buttons))
+        return
+    status = "approved" if action == "appr" else "rejected"
+    now = now_utc_str()
+    with db_session() as con:
+        updated = con.execute(
+            f"UPDATE {table} SET status=?, reviewed_by=?, reviewed_at=? WHERE id=? AND status='pending'",
+            (status, uid, now, request_id),
+        ).rowcount
+        if updated and status == "approved":
+            con.execute("""INSERT INTO channel_memberships
+                (user_id, channel_id, role, permissions_json, is_active, added_by, created_at, updated_at)
+                VALUES (?, ?, 'admin', ?, 1, ?, ?, ?)
+                ON CONFLICT(user_id, channel_id) DO UPDATE SET role='admin',
+                    permissions_json=excluded.permissions_json, is_active=1, updated_at=excluded.updated_at
+                WHERE channel_memberships.role='writer' OR
+                    (channel_memberships.role='admin' AND channel_memberships.is_active=0)""",
+                (row["user_id"], row["channel_id"], json.dumps(DEFAULT_ADMIN_PERMISSIONS), uid, now, now))
+    if not updated:
+        await query.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
+        return
+    result = "تأیید شد" if status == "approved" else "رد شد"
+    log_audit(uid, "role_request_review", f"{kind} #{request_id}: {status}", str(row["channel_id"]))
+    with suppress(TelegramError):
+        await bot.send_message(chat_id=row["user_id"], text=f"درخواست همکاری شما {result}.")
+    await query.edit_message_text(f"درخواست همکاری {result}.",
+                                  reply_markup=InlineKeyboardMarkup([[btn("⬅️ درخواست‌ها", "req:owner_inbox")]]))
+
+
 async def _handle_callback_section_4(update, context, query, uid: int, data: str, role: str, user) -> bool:
     """Isolated callback section: ۴. گردش کار درخواست نقش‌ها و تفویض اختیار به مالک."""
     # -------------------------------------------------------------
@@ -3222,6 +3310,26 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
             reply_markup=InlineKeyboardMarkup(kb),
         )
         return True
+    if data.startswith("req:list:"):
+        cid = int(data.split(":")[2])
+        if not can_review_writer_request(uid, cid):
+            await query.answer("شما مجوز مشاهده درخواست‌های این کانال را ندارید.", show_alert=True)
+            return True
+        with db_session() as con:
+            rows = con.execute(
+                "SELECT id, user_id FROM writer_requests WHERE channel_id=? AND status='pending' ORDER BY id DESC LIMIT 20",
+                (cid,),
+            ).fetchall()
+        buttons = [[btn(f"✍️ درخواست کاربر {r['user_id']}", f"wreq:view:{r['id']}")] for r in rows]
+        buttons.append([btn("⬅️ پنل کانال", f"ch:view:{cid}")])
+        await query.edit_message_text("درخواست‌های نویسندگی" if rows else "درخواست نویسندگی در انتظار بررسی نیست.",
+                                      reply_markup=InlineKeyboardMarkup(buttons))
+        return True
+
+    if data.startswith(("areq:view:", "areq:appr:", "areq:rej:", "wreq:rej:")):
+        await review_role_request(context.bot, query, uid, data)
+        return True
+
     if data.startswith("wreq:view:"):
         req_id = int(data.split(":")[2])
         with db_session() as con:
@@ -3275,7 +3383,7 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
             con.execute("""INSERT INTO channel_memberships(user_id, channel_id, role, permissions_json, is_active, added_by, created_at, updated_at)
                 VALUES(?, ?, 'writer', ?, 1, ?, ?, ?)
                 ON CONFLICT(user_id, channel_id) DO UPDATE SET role='writer', permissions_json=excluded.permissions_json, is_active=1, updated_at=excluded.updated_at
-                WHERE channel_memberships.role<>'owner'""",
+                WHERE channel_memberships.role='writer'""",
                 (target_uid, chid, json.dumps(DEFAULT_WRITER_PERMISSIONS), uid, now_ts, now_ts))
 
         log_audit(uid, "editor_add", f"تأیید درخواست نویسندگی #{req_id} برای کاربر {target_uid} در کانال #{chid}", str(chid))
@@ -3301,8 +3409,15 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
         await query.edit_message_text("✅ درخواست نویسندگی تأیید شد و کاربر دسترسی دریافت کرد.", reply_markup=InlineKeyboardMarkup([[btn("⬅️ صندوق درخواست‌ها", "req:owner_inbox")]]))
         return True
 
+    if data.startswith("wreq:owner_appr:"):
+        await callback_router(update, context, menu_data=f"wreq:view:{int(data.split(':')[2])}")
+        return True
+
     if data.startswith("wreq:owner_delg:"):
         cid = int(data.split(":")[2])
+        if not is_channel_owner(uid, cid):
+            await query.answer("این گزینه فقط برای مالک کانال است.", show_alert=True)
+            return True
         with db_session() as con:
             con.execute("UPDATE channel_settings SET delegate_writer_approvals=1, updated_at=? WHERE channel_id=?", (now_utc_str(), cid))
         await query.answer("🤝 اختیار تأیید نویسندگان با موفقیت به ادمین‌های مجاز تفویض شد.", show_alert=True)
@@ -3312,6 +3427,9 @@ async def _handle_callback_section_4(update, context, query, uid: int, data: str
         parts = data.split(":")
         cid = int(parts[2])
         target_uid = int(parts[3])
+        if not is_channel_owner(uid, cid):
+            await query.answer("این گزینه فقط برای مالک کانال است.", show_alert=True)
+            return True
         with db_session() as con:
             con.execute("UPDATE channel_memberships SET is_active=0, updated_at=? WHERE user_id=? AND channel_id=? AND role='writer'", (now_utc_str(), target_uid, cid))
             ch = con.execute("SELECT title FROM channels WHERE id=?", (cid,)).fetchone()
@@ -3538,6 +3656,37 @@ async def _handle_callback_section_5(update, context, query, uid: int, data: str
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return True
 
+    if data.startswith("ch:stats:"):
+        cid = int(data.split(":")[2])
+        if not (is_channel_owner(uid, cid) or has_channel_permission(uid, cid, "can_view_stats")):
+            await query.answer("آمار کانال برای نقش شما مجاز نیست.", show_alert=True)
+            return True
+        with db_session() as con:
+            ch = con.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone()
+        if not ch:
+            await query.answer("کانال پیدا نشد.", show_alert=True)
+            return True
+        try:
+            count = await context.bot.get_chat_member_count(ch["chat_id"])
+        except TelegramError:
+            count = None
+        with db_session() as con:
+            previous = con.execute(
+                "SELECT member_count FROM channel_snapshots WHERE channel_id=? ORDER BY id DESC LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if count is not None:
+                con.execute("INSERT INTO channel_snapshots(channel_id, member_count, snapshot_at) VALUES(?,?,?)",
+                            (cid, count, now_utc_str()))
+                con.execute("UPDATE channels SET member_count=? WHERE id=?", (count, cid))
+        text = f"📊 {ch['title']}\nتعداد اعضا: {count if count is not None else ch['member_count']}"
+        if count is None:
+            text += "\nآخرین مقدار ذخیره‌شده؛ به‌روزرسانی تلگرام در دسترس نیست."
+        elif previous:
+            text += f"\nتغییر نسبت به بررسی قبلی: {count - previous['member_count']:+}"
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[btn("⬅️ پنل کانال", f"ch:view:{cid}")]]))
+        return True
+
     if data.startswith("ch:check:"):
         cid = int(data.split(":")[2])
         if not is_channel_owner(uid, cid):
@@ -3553,8 +3702,7 @@ async def _handle_callback_section_5(update, context, query, uid: int, data: str
             await query.answer("✅ وضعیت فنی کانال به‌روزرسانی شد؛ مالکیت و نقش‌ها محفوظ ماندند.", show_alert=True)
         else:
             await query.answer(f"⚠️ نقص در دسترسی:\n{info['error']}", show_alert=True)
-        query.data = f"ch:view:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"ch:view:{cid}")
         return True
 
     if data.startswith("ch:toggle:"):
@@ -3571,8 +3719,7 @@ async def _handle_callback_section_5(update, context, query, uid: int, data: str
 
         log_audit(uid, "channel_update", f"تغییر وضعیت کانال #{cid} به {new_st}", str(cid))
         await query.answer("وضعیت کانال تغییر کرد.")
-        query.data = f"ch:view:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"ch:view:{cid}")
         return True
 
     if data.startswith("ch:del_ask:"):
@@ -3608,8 +3755,7 @@ async def _handle_callback_section_5(update, context, query, uid: int, data: str
 
         log_audit(uid, "channel_remove", f"حذف کانال #{cid}", str(cid))
         await query.answer("کانال با موفقیت حذف شد.", show_alert=True)
-        query.data = "ch:owner_list"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="ch:owner_list")
         return True
     return False
 
@@ -3761,8 +3907,7 @@ async def _handle_callback_section_6(update, context, query, uid: int, data: str
             con.execute("UPDATE channel_settings SET watermark_pos=?, updated_at=? WHERE channel_id=?", (new_pos, now_utc_str(), cid))
             con.execute("UPDATE channels SET watermark_position=? WHERE id=?", (new_pos, cid))
         await query.answer("موقعیت واترمارک تغییر یافت.")
-        query.data = f"wm:ch:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"wm:ch:{cid}")
         return True
 
     if data.startswith("wm:tog_active:"):
@@ -3777,8 +3922,7 @@ async def _handle_callback_section_6(update, context, query, uid: int, data: str
             con.execute("UPDATE channel_settings SET watermark_active=?, updated_at=? WHERE channel_id=?", (new_act, now_utc_str(), cid))
             con.execute("UPDATE channels SET watermark_enabled=? WHERE id=?", (new_act, cid))
         await query.answer("وضعیت واترمارک تغییر کرد.")
-        query.data = f"wm:ch:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"wm:ch:{cid}")
         return True
 
     if data.startswith("wm:set_sep:"):
@@ -3857,8 +4001,7 @@ async def _handle_callback_section_7(update, context, query, uid: int, data: str
             con.execute("UPDATE channel_settings SET anti_spam_enabled=?, updated_at=? WHERE channel_id=?", (new_s, now_utc_str(), cid))
         await query.answer("وضعیت ضداسپم تغییر یافت.", show_alert=True)
         await notify_channel_owners(context.bot, [cid], f"🛡 وضعیت گارد ضداسپم کانال توسط کاربر <code>{uid}</code> تغییر کرد.", exclude_user_id=uid)
-        query.data = f"sec:ch:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"sec:ch:{cid}")
         return True
 
     if data.startswith("sec:set_limit:"):
@@ -3958,8 +4101,7 @@ async def _handle_callback_section_7(update, context, query, uid: int, data: str
 
         log_audit(uid, "admin_post_purge", f"پاکسازی {deleted_cnt} پیام کاربر {target_author} در کانال #{cid}", str(cid))
         await query.answer(f"✅ تعداد {deleted_cnt} پیام با موفقیت از کانال تلگرام حذف شد.", show_alert=True)
-        query.data = f"sec:ch:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"sec:ch:{cid}")
         return True
     return False
 
@@ -4275,7 +4417,11 @@ async def _handle_callback_section_9(update, context, query, uid: int, data: str
         rec_id = int(data.split(":")[2])
         with db_session() as con:
             itm = con.execute("SELECT * FROM received_posts WHERE id=? AND user_id=?", (rec_id, uid)).fetchone()
-            if not itm:
+            if not itm or not con.execute(
+                "UPDATE received_posts SET is_converted_to_draft=1 WHERE id=? AND user_id=? AND is_converted_to_draft=0",
+                (rec_id, uid),
+            ).rowcount:
+                await query.answer("پیام یافت نشد یا قبلاً تبدیل شده است.", show_alert=True)
                 return True
             channels = get_user_channel_ids(uid, "can_compose")
             cur = con.execute("""
@@ -4293,8 +4439,6 @@ async def _handle_callback_section_9(update, context, query, uid: int, data: str
             for ch_id in channels:
                 con.execute("INSERT INTO post_targets(post_id, channel_id, status) VALUES(?, ?, 'scheduled')", (new_pid, ch_id))
 
-            con.execute("UPDATE received_posts SET is_converted_to_draft=1 WHERE id=?", (rec_id,))
-
         await query.answer("✅ پیام با موفقیت به پیش‌نویس در استودیو تبدیل شد!", show_alert=True)
         await show_compose_hub(query, new_pid, uid)
         return True
@@ -4304,8 +4448,7 @@ async def _handle_callback_section_9(update, context, query, uid: int, data: str
         with db_session() as con:
             con.execute("DELETE FROM received_posts WHERE id=? AND user_id=?", (rec_id, uid))
         await query.answer("پیام از اینباکس حذف شد.")
-        query.data = "inb:list"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="inb:list")
         return True
     return False
 
@@ -4438,8 +4581,7 @@ async def _handle_callback_section_10(update, context, query, uid: int, data: st
                 return True
             con.execute("DELETE FROM button_templates WHERE id=?", (tpl_id,))
         await query.answer("قالب حذف شد.")
-        query.data = "btnm:menu"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="btnm:menu")
         return True
     return False
 
@@ -4552,8 +4694,7 @@ async def _handle_callback_section_11(update, context, query, uid: int, data: st
                 con.execute("INSERT INTO post_targets(post_id, channel_id, status) VALUES(?, ?, 'scheduled')", (post_id, chid))
 
         await query.answer("کانال مقصد تغییر یافت.")
-        query.data = f"cp:targets:{post_id}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"cp:targets:{post_id}")
         return True
     if data.startswith("cp:tog_caption_pos:"):
         post_id = int(data.split(":")[2])
@@ -4682,13 +4823,9 @@ async def _handle_callback_section_12(update, context, query, uid: int, data: st
         return True
     if data.startswith("bb:add_like:"):
         post_id = int(data.split(":")[2])
-        with db_session() as con:
-            max_r = con.execute("SELECT COALESCE(MAX(row_index), 0) FROM post_buttons WHERE post_id=?", (post_id,)).fetchone()[0]
-            con.execute("""
-                INSERT INTO post_buttons(post_id, button_type, text, target_value, row_index, col_index)
-                VALUES(?, 'like', '❤️ پسندیدم', 'like', ?, 0)
-            """, (post_id, max_r + 1))
-        await query.answer("❤️ دکمه لایک زنده اضافه شد!")
+        if not add_post_button(post_id, "like", "❤️ پسندیدم", "like"):
+            await query.answer("پست قابل ویرایش نیست یا سقف دکمه‌ها پر است.", show_alert=True)
+            return True
         await show_button_builder_menu(query, post_id)
         return True
     if data.startswith("bb:add_alert:"):
@@ -4938,6 +5075,19 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
         target_role = parts[4]
         now_ts = now_utc_str()
 
+        if target_role not in ("writer", "admin") or not can_manage_channel_members(uid, cid):
+            await query.answer("این تغییر مجاز نیست.", show_alert=True)
+            return True
+        if target_role == "admin" and not is_channel_owner(uid, cid):
+            await query.answer("تنها مالک کانال می‌تواند مدیر تعیین کند.", show_alert=True)
+            return True
+        with db_session() as con:
+            existing = con.execute("SELECT role FROM channel_memberships WHERE user_id=? AND channel_id=?",
+                                   (target_uid, cid)).fetchone()
+        if is_channel_owner(target_uid, cid) or (target_role == "writer" and existing and existing["role"] == "admin"):
+            await query.answer("نقش مالک یا مدیر با افزودن نویسنده تغییر نمی‌کند.", show_alert=True)
+            return True
+
         if target_role == "writer":
             with db_session() as con:
                 con.execute("""INSERT INTO channel_memberships(user_id, channel_id, role, permissions_json, is_active, added_by, created_at, updated_at)
@@ -4945,8 +5095,7 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
                     ON CONFLICT(user_id, channel_id) DO UPDATE SET role='writer', permissions_json=excluded.permissions_json, is_active=1, updated_at=excluded.updated_at""",
                     (target_uid, cid, json.dumps(DEFAULT_WRITER_PERMISSIONS), uid, now_ts, now_ts))
             await query.answer("✅ همکار با نقش نویسنده اضافه گردید.", show_alert=True)
-            query.data = f"adm:view:{cid}:{target_uid}"
-            await callback_router(update, context)
+            await callback_router(update, context, menu_data=f"adm:view:{cid}:{target_uid}")
             return True
         else:
             with db_session() as con:
@@ -4955,8 +5104,7 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
                     ON CONFLICT(user_id, channel_id) DO UPDATE SET role='admin', permissions_json=excluded.permissions_json, is_active=1, updated_at=excluded.updated_at""",
                     (target_uid, cid, json.dumps(DEFAULT_ADMIN_PERMISSIONS), uid, now_ts, now_ts))
             await query.answer("✅ همکار با نقش ادمین اضافه گردید. می‌توانید ماتریس دسترسی‌ها را شخصی‌سازی کنید.", show_alert=True)
-            query.data = f"adm:view:{cid}:{target_uid}"
-            await callback_router(update, context)
+            await callback_router(update, context, menu_data=f"adm:view:{cid}:{target_uid}")
             return True
 
     if data.startswith("adm:view:"):
@@ -5046,18 +5194,23 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
                 perms = {}
 
             defaults = DEFAULT_ADMIN_PERMISSIONS if mem["role"] == "admin" else DEFAULT_WRITER_PERMISSIONS
-            cur_v = bool(perms.get(perm_key, defaults.get(perm_key, False)))
+            if perm_key not in defaults:
+                await query.answer("این مجوز برای این نقش تعریف نشده است.", show_alert=True)
+                return True
+            cur_v = bool(perms.get(perm_key, defaults[perm_key]))
             perms[perm_key] = not cur_v
             con.execute("UPDATE channel_memberships SET permissions_json=?, updated_at=? WHERE channel_id=? AND user_id=?", (json.dumps(perms), now_utc_str(), cid, target_uid))
 
         await query.answer(f"مجوز {perm_key} تغییر کرد.")
-        query.data = f"adm:view:{cid}:{target_uid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"adm:view:{cid}:{target_uid}")
         return True
 
     if data.startswith("adm:promote_tg:"):
         parts = data.split(":")
         cid = int(parts[2])
+        if not is_channel_owner(uid, cid):
+            await query.answer("این گزینه فقط برای مالک کانال است.", show_alert=True)
+            return True
         target_uid = int(parts[3])
         with db_session() as con:
             ch = con.execute("SELECT chat_id, title FROM channels WHERE id=?", (cid,)).fetchone()
@@ -5071,8 +5224,8 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
                 can_pin_messages=True,
             )
             await query.answer("✅ کاربر با موفقیت در کانال تلگرام به ادمین رسمی ارتقا یافت!", show_alert=True)
-        except Exception as exc:
-            await query.answer(f"⚠️ ارتقا در تلگرام ناموفق بود:\n{str(exc)}\nمطمئن شوید ربات دسترسی Add Admins دارد.", show_alert=True)
+        except TelegramError:
+            await query.answer("⚠️ ارتقا ناموفق بود. دسترسی Add Admins ربات را بررسی کنید.", show_alert=True)
         return True
 
     if data.startswith("adm:del:"):
@@ -5086,8 +5239,7 @@ async def _handle_callback_section_14(update, context, query, uid: int, data: st
             con.execute("UPDATE channel_memberships SET is_active=0, updated_at=? WHERE channel_id=? AND user_id=?", (now_utc_str(), cid, target_uid))
         log_audit(uid, "editor_remove", f"عزل همکار {target_uid} از کانال #{cid}", str(cid))
         await query.answer("همکار با موفقیت عزل شد.", show_alert=True)
-        query.data = f"adm:list:{cid}"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data=f"adm:list:{cid}")
         return True
     return False
 
@@ -5210,8 +5362,13 @@ async def _handle_callback_section_16(update, context, query, uid: int, data: st
         return True
     if data.startswith("bc:confirm:"):
         camp_id = int(data.split(":")[2])
-        # شروع ارسال در پس‌زمینه
-        asyncio.create_task(execute_global_broadcast(context.bot, camp_id, uid))
+        with db_session() as con:
+            campaign = con.execute("SELECT status FROM broadcast_campaigns WHERE id=? AND created_by=?",
+                                   (camp_id, uid)).fetchone()
+        if not campaign or campaign["status"] != "pending":
+            await query.answer("این ارسال دیگر در انتظار تأیید نیست.", show_alert=True)
+            return True
+        context.application.create_task(execute_global_broadcast(context.bot, camp_id, uid))
         await query.edit_message_text(
             f"🚀 <b>ارسال پیام سراسری #{camp_id} آغاز گردید!</b>\n\n"
             "ربات در پس‌زمینه پیام را با رعایت دقیق سقف Rate Limit تلگرام ارسال خواهد کرد و پس از پایان، گزارش نهایی به شما تحویل داده می‌شود.",
@@ -5222,7 +5379,13 @@ async def _handle_callback_section_16(update, context, query, uid: int, data: st
     if data.startswith("bc:cancel:"):
         camp_id = int(data.split(":")[2])
         with db_session() as con:
-            con.execute("UPDATE broadcast_campaigns SET status='cancelled' WHERE id=?", (camp_id,))
+            changed = con.execute(
+                "UPDATE broadcast_campaigns SET status='cancelled' WHERE id=? AND created_by=? AND status='pending'",
+                (camp_id, uid),
+            ).rowcount
+        if not changed:
+            await query.answer("فقط پیش‌نویس ارسال قابل لغو است.", show_alert=True)
+            return True
         await query.answer("کمپین لغو شد.")
         await query.edit_message_text("❌ ارسال پیام سراسری لغو گردید.", reply_markup=InlineKeyboardMarkup([[btn("⬅️ بازگشت", "bc:menu")]]))
         return True
@@ -5269,8 +5432,7 @@ async def _handle_callback_section_17(update, context, query, uid: int, data: st
         with db_session() as con:
             con.execute("DELETE FROM global_forced_join WHERE id=?", (ch_id,))
         await query.answer("کانال اجباری حذف شد.")
-        query.data = "gfjoin:menu"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="gfjoin:menu")
         return True
     return False
 
@@ -5324,8 +5486,11 @@ async def _handle_callback_section_18(update, context, query, uid: int, data: st
         return True
     if data.startswith("bkp:send:"):
         fname = data.split(":", 2)[2]
-        fpath = os.path.join(BACKUP_DIR, fname)
-        if os.path.exists(fpath):
+        with db_session() as con:
+            registered = con.execute("SELECT 1 FROM backups WHERE filename=?", (fname,)).fetchone()
+        root = os.path.realpath(BACKUP_DIR)
+        fpath = os.path.realpath(os.path.join(root, fname))
+        if registered and os.path.dirname(fpath) == root and os.path.isfile(fpath):
             await query.answer("در حال ارسال فایل...")
             with open(fpath, "rb") as f:
                 await context.bot.send_document(chat_id=uid, document=f, caption=f"🗄 نسخه پشتیبان پایگاه داده: {fname}")
@@ -5475,8 +5640,7 @@ async def _handle_callback_section_19(update, context, query, uid: int, data: st
 
         log_audit(uid, "post_delete_remote", f"حذف پست #{post_id} از {deleted} کانال", str(post_id))
         await query.answer(f"✅ پیام از {deleted} کانال با موفقیت حذف شد.", show_alert=True)
-        query.data = "arc:list:0"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="arc:list:0")
         return True
 
     if data.startswith("arc:duplicate:"):
@@ -5535,11 +5699,11 @@ async def _handle_callback_section_20(update, context, query, uid: int, data: st
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return True
     if data == "diag:vacuum":
-        with db_session() as con:
+        # VACUUM runs outside a write transaction.
+        with closing(sqlite3.connect(DB_PATH, isolation_level=None)) as con:
             con.execute("VACUUM")
         await query.answer("✅ دیتابیس با موفقیت بهینه‌سازی و فشرده شد.", show_alert=True)
-        query.data = "diag:menu"
-        await callback_router(update, context)
+        await callback_router(update, context, menu_data="diag:menu")
         return True
     if data == "diag:recent_audits":
         with db_session() as con:
@@ -5633,15 +5797,26 @@ async def _handle_callback_section_21(update, context, query, uid: int, data: st
     return False
 
 
-async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE, *, menu_data: Optional[str] = None) -> None:
     """مسیریاب مرکزی تمام دکمه‌های شیشه‌ای و کلیک‌ها با احراز هویت بدون‌اعتماد (Zero-Trust)"""
     query: Optional[CallbackQuery] = update.callback_query
     if not query:
         return
 
     user = query.from_user
+    data = menu_data if menu_data is not None else (query.data or "")
+    public_button = re.fullmatch(r"(?:plk|pal|pcp):[0-9]{1,18}", data)
+    if data.startswith(("plk:", "pal:", "pcp:")) and not public_button:
+        await query.answer("دکمه معتبر نیست.")
+        return
+    if not public_button and (
+        not query.message or query.message.chat.type != ChatType.PRIVATE
+    ):
+        await query.answer("منوی مدیریت فقط در گفت‌وگوی خصوصی باز می‌شود.", show_alert=True)
+        return
     register_or_update_user(user)
-    data = query.data or ""
+    if data == "su:menu":  # Support keyboards sent by previous releases.
+        data = "sowner:menu"
     uid = user.id
     role = get_user_primary_role(uid)
 
@@ -5653,6 +5828,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         now_ts = now_utc_str()
         liked = False
         with db_session() as con:
+            if not con.execute("SELECT 1 FROM post_buttons WHERE id=? AND button_type=?",
+                               (btn_id, "like")).fetchone():
+                await query.answer("این دکمه دیگر موجود نیست.")
+                return
             existing = con.execute("SELECT id FROM post_likes WHERE button_id=? AND user_id=?", (btn_id, uid)).fetchone()
             if existing:
                 con.execute("DELETE FROM post_likes WHERE button_id=? AND user_id=?", (btn_id, uid))
@@ -5685,6 +5864,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("pal:"):
         btn_id = int(data.split(":")[1])
         with db_session() as con:
+            if not con.execute("SELECT 1 FROM post_buttons WHERE id=? AND button_type=?",
+                               (btn_id, "alert")).fetchone():
+                await query.answer("این دکمه دیگر موجود نیست.")
+                return
             con.execute("INSERT INTO button_clicks(button_id, user_id, clicked_at) VALUES(?, ?, ?)", (btn_id, uid, now_utc_str()))
             b_row = con.execute("SELECT target_value FROM post_buttons WHERE id=?", (btn_id,)).fetchone()
         alert_msg = b_row["target_value"] if b_row else "اطلاعیه"
@@ -5697,6 +5880,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("pcp:"):
         btn_id = int(data.split(":")[1])
         with db_session() as con:
+            if not con.execute("SELECT 1 FROM post_buttons WHERE id=? AND button_type=?",
+                               (btn_id, "copy")).fetchone():
+                await query.answer("این دکمه دیگر موجود نیست.")
+                return
             con.execute("INSERT INTO button_clicks(button_id, user_id, clicked_at) VALUES(?, ?, ?)", (btn_id, uid, now_utc_str()))
             b_row = con.execute("SELECT target_value FROM post_buttons WHERE id=?", (btn_id,)).fetchone()
         copy_text = b_row["target_value"] if b_row else ""
@@ -5793,13 +5980,102 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if await _handle_callback_section_21(update, context, query, uid, data, role, user):
         return
+    await query.edit_message_text("این گزینه در منوی فعلی موجود نیست.",
+                                  reply_markup=InlineKeyboardMarkup([[btn("⬅️ منوی اصلی", "m:home")]]))
 
 # =========================================================
 #             مسیریاب پیام‌های متنی و اسناد ورودی
 # =========================================================
 
+def message_content(message) -> Tuple[str, str, Optional[str]]:
+    """Extract the supported Telegram media and HTML-safe caption from one message."""
+    text = (getattr(message, "text_html", None) or getattr(message, "caption_html", None)
+            or html.escape(getattr(message, "text", None) or getattr(message, "caption", None) or ""))
+    for kind in ("photo", "video", "animation", "document", "audio", "voice"):
+        media = getattr(message, kind, None)
+        if media:
+            return (text, kind, (media[-1] if kind == "photo" else media).file_id)
+    return text, "text", None
+
+
 async def _handle_message_state_machine(update, context, msg, uid: int, user, role: str, state, s_data: Dict[str, Any], panel_mid) -> bool:
-    """Handle wizard states in isolation; each state returns True when it consumes the message."""
+    """Consume the next wizard message, checking the user's current permissions."""
+    if state in {"bb_wait_url_btn", "bb_wait_alert_btn", "bb_wait_copy_btn"}:
+        pid = int(s_data.get("post_id") or 0)
+        if not (can_access_post(uid, pid, "edit_own") or can_access_post(uid, pid, "can_edit_posts")):
+            clear_user_state(uid)
+            await msg.reply_text("مجوز ویرایش این پست را ندارید.")
+            return True
+        label, sep, value = (msg.text or "").partition("|")
+        label, value = label.strip(), value.strip()
+        kind = state.split("_")[2]
+        if not sep or not label or not value or len(label) > 64 or (
+            kind == "url" and not validate_url(value)
+        ) or (kind != "url" and len(value) > (180 if kind == "copy" else 200)):
+            await msg.reply_text("عنوان و مقدار معتبر را با | جدا کنید.")
+            return True
+        if not add_post_button(pid, kind, label, value):
+            await msg.reply_text("پست قابل ویرایش نیست یا به سقف دکمه‌ها رسیده است.")
+            return True
+        clear_user_state(uid)
+        await show_button_builder_menu(msg, pid)
+        return True
+
+    if state in {"bc_wait_content", "gfjoin_wait_info"}:
+        if not is_super_owner(uid):
+            clear_user_state(uid)
+            await msg.reply_text("این گزینه فقط برای مالک سراسری است.")
+            return True
+        if state == "bc_wait_content":
+            group = s_data.get("target_group")
+            text, kind, file_id = message_content(msg)
+            limit = TELEGRAM_CAPTION_LIMIT if file_id else TELEGRAM_MSG_LIMIT
+            if (group not in {"all", "guests", "writers", "admins", "owners"}
+                or kind not in {"text", "photo", "video", "document"}
+                or not (text.strip() or file_id) or len(text) > limit):
+                await msg.reply_text("متن، تصویر، فیلم یا سند معتبر در محدوده مجاز ارسال کنید.")
+                return True
+            with db_session() as con:
+                campaign_id = con.execute(
+                    """INSERT INTO broadcast_campaigns(created_by, target_group, content_text, media_type, file_id, created_at)
+                       VALUES(?,?,?,?,?,?)""",
+                    (uid, group, text, kind, file_id or "", now_utc_str()),
+                ).lastrowid
+            clear_user_state(uid)
+            await msg.reply_text(
+                f"پیش‌نویس پیام همگانی ({group})\n{(getattr(msg, 'text', None) or getattr(msg, 'caption', None) or kind)[:1000]}",
+                reply_markup=InlineKeyboardMarkup([[btn("✅ ارسال", f"bc:confirm:{campaign_id}"),
+                                                    btn("❌ لغو", f"bc:cancel:{campaign_id}")]]),
+            )
+            return True
+
+        fields = [x.strip() for x in (msg.text or "").split("|", 2)]
+        if len(fields) != 3 or not all(fields) or not re.fullmatch(r"-100[0-9]+", fields[1]) or (
+            not validate_url(fields[2]) or not fields[2].startswith("https://t.me/")
+        ):
+            await msg.reply_text("عنوان | شناسه عددی کانال | لینک https://t.me/ را ارسال کنید.")
+            return True
+        title, chat_id, link = fields
+        try:
+            me = await context.bot.get_me()
+            chat = await context.bot.get_chat(int(chat_id))
+            member = await context.bot.get_chat_member(chat.id, me.id)
+        except TelegramError:
+            await msg.reply_text("دسترسی به کانال قابل بررسی نیست.")
+            return True
+        if chat.type != ChatType.CHANNEL or member.status != ChatMemberStatus.ADMINISTRATOR:
+            await msg.reply_text("ربات باید در این کانال ادمین باشد.")
+            return True
+        with db_session() as con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("DELETE FROM global_forced_join WHERE chat_id=?", (chat_id,))
+            con.execute("INSERT INTO global_forced_join(chat_id,title,invite_link,created_at) VALUES(?,?,?,?)",
+                        (chat_id, title, link, now_utc_str()))
+        clear_user_state(uid)
+        await msg.reply_text("کانال عضویت اجباری ثبت شد.",
+                             reply_markup=InlineKeyboardMarkup([[btn("⬅️ عضویت اجباری", "gfjoin:menu")]]))
+        return True
+
 
     # ۱. درخواست نویسندگی/ادمینی به‌صورت خصوصی (بدون افشای فهرست کانال‌ها)
     if state in ("req_wait_writer_manual", "req_wait_admin_manual"):
@@ -5967,10 +6243,10 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
     # ۴. اتصال کانال جدید (Add Channel Wizard)
     if state == "ch_wait_input":
         chat_ref = None
-        if msg.forward_origin and hasattr(msg.forward_origin, "chat") and msg.forward_origin.chat.type == ChatType.CHANNEL:
-            chat_ref = msg.forward_origin.chat.id
-        elif msg.forward_from_chat and msg.forward_from_chat.type == ChatType.CHANNEL:
-            chat_ref = msg.forward_from_chat.id
+        origin = getattr(msg, "forward_origin", None)
+        forwarded_chat = getattr(origin, "chat", None) or getattr(msg, "forward_from_chat", None)
+        if getattr(forwarded_chat, "type", None) == ChatType.CHANNEL:
+            chat_ref = forwarded_chat.id
         elif msg.text:
             raw = msg.text.strip()
             chat_ref = int(raw) if raw.lstrip("-").isdigit() else (raw if raw.startswith("@") else None)
@@ -6025,28 +6301,7 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
             await msg.reply_text("⛔️ مجوز ساخت یا ویرایش این پست را ندارید.")
             return True
 
-        text_content = msg.text or msg.caption or ""
-        media_fid = None
-        m_type = "text"
-
-        if msg.photo:
-            media_fid = msg.photo[-1].file_id
-            m_type = "photo"
-        elif msg.video:
-            media_fid = msg.video.file_id
-            m_type = "video"
-        elif msg.document:
-            media_fid = msg.document.file_id
-            m_type = "document"
-        elif msg.audio:
-            media_fid = msg.audio.file_id
-            m_type = "audio"
-        elif msg.voice:
-            media_fid = msg.voice.file_id
-            m_type = "voice"
-        elif msg.animation:
-            media_fid = msg.animation.file_id
-            m_type = "animation"
+        text_content, m_type, media_fid = message_content(msg)
 
         if not (text_content.strip() or media_fid):
             await msg.reply_text("لطفاً متن یا یک رسانه پشتیبانی‌شده ارسال کنید.")
@@ -6207,8 +6462,12 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
     if state == "wm_wait_request_text":
         cid = int(s_data.get("channel_id") or 0)
         wm_txt = (msg.text or "").strip()
-        if not wm_txt:
-            await msg.reply_text("❌ متن واترمارک نمی‌تواند خالی باشد.")
+        if not has_channel_access(uid, cid):
+            clear_user_state(uid)
+            await msg.reply_text("شما به این کانال دسترسی ندارید.")
+            return True
+        if not wm_txt or len(wm_txt) > 500:
+            await msg.reply_text("متن واترمارک باید بین ۱ تا ۵۰۰ نویسه باشد.")
             return True
         clear_user_state(uid)
         now_ts = now_utc_str()
@@ -6282,8 +6541,10 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
         raw = (msg.text or "").strip()
         try:
             parts = [int(x.strip()) for x in raw.split("|")]
-            max_p, win_m = parts[0], parts[1]
-        except Exception:
+            max_p, win_m = parts
+            if not 1 <= max_p <= 10_000 or not 1 <= win_m <= 1440:
+                raise ValueError("limits out of range")
+        except ValueError:
             await msg.reply_text("❌ فرمت نامعتبر است. نمونه صحیح: <code>5 | 10</code> (۵ پست در ۱۰ دقیقه)", parse_mode=ParseMode.HTML)
             return True
         clear_user_state(uid)
@@ -6438,11 +6699,26 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
     if state == "appr_wait_reject_reason":
         post_id = int(s_data.get("post_id") or 0)
         reason = (msg.text or "").strip()
+        if not reason or len(reason) > 1000:
+            await msg.reply_text("دلیل رد را در حداکثر ۱۰۰۰ نویسه بنویسید.")
+            return True
         clear_user_state(uid)
+        if not authorize_callback_action(f"appr:ask_rej:{post_id}", uid)[0]:
+            await msg.reply_text("مجوز رد این پست را ندارید.")
+            return True
         now_ts = now_utc_str()
         with db_session() as con:
-            p = con.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
-            con.execute("UPDATE posts SET status='rejected', rejection_reason=?, updated_at=? WHERE id=?", (reason, now_ts, post_id))
+            changed = con.execute(
+                "UPDATE posts SET status='rejected', rejection_reason=?, updated_at=? WHERE id=? AND status='pending_approval'",
+                (reason, now_ts, post_id),
+            ).rowcount
+            if changed:
+                con.execute("UPDATE scheduled_posts SET status='cancelled' WHERE post_id=? AND status='pending_approval'",
+                            (post_id,))
+            p = con.execute("SELECT author_id FROM posts WHERE id=?", (post_id,)).fetchone()
+        if not changed:
+            await msg.reply_text("این پست دیگر در انتظار بررسی نیست.")
+            return True
 
         if p and p["author_id"] != uid:
             try:
@@ -6561,6 +6837,27 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
     if await _handle_message_state_machine(update, context, msg, uid, user, role, state, s_data, panel_mid):
         return
 
+    # Keep forwarded items private to the receiving account until it selects a draft destination.
+    origin = getattr(msg, "forward_origin", None)
+    if origin:
+        text, kind, file_id = message_content(msg)
+        if text.strip() or file_id:
+            source = getattr(origin, "chat", None)
+            sender = getattr(origin, "sender_user", None) or getattr(origin, "sender_chat", None) or source
+            name = (getattr(sender, "title", None) or getattr(sender, "first_name", None)
+                    or getattr(origin, "sender_user_name", None) or "")
+            with db_session() as con:
+                con.execute(
+                    """INSERT INTO received_posts(user_id, from_chat_id, from_message_id, forward_origin_type,
+                       sender_name, content_type, text_or_caption, media_file_id, received_at)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (uid, getattr(source, "id", None), getattr(origin, "message_id", None),
+                     str(origin.type), name, kind, text, file_id or "", now_utc_str()),
+                )
+            await msg.reply_text("پیام در صندوق ورودی ذخیره شد.",
+                                 reply_markup=InlineKeyboardMarkup([[btn("📥 دریافتی‌ها", "inb:cat:received")]]))
+            return
+
     role = get_user_primary_role(uid)
     role_fa = ROLE_LABELS.get(role, role)
 
@@ -6608,13 +6905,15 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.critical("Conflict: Another instance of this bot is already running with the same token!")
         return
 
-    logger.error("Unhandled exception occurred: %s", exc, exc_info=exc)
+    # Provider exceptions may contain URLs with credentials; persist only the error class.
+    error_type = type(exc).__name__
+    logger.error("Unhandled exception: %s", error_type)
     try:
         with db_session() as con:
             con.execute("""
                 INSERT INTO system_events(event_name, severity, details, logged_at)
                 VALUES('unhandled_exception', 'error', ?, ?)
-            """, (str(exc), now_utc_str()))
+            """, (error_type, now_utc_str()))
     except Exception:
         pass
 
@@ -6864,6 +7163,8 @@ def main() -> None:
         sys.exit(1)
 
     # مقداردهی اولیه پایگاه داده
+    if os.name == "posix":
+        os.umask(0o077)  # New SQLite, WAL and backup files stay private.
     os.makedirs(BACKUP_DIR, exist_ok=True)
     os.makedirs(EXPORTS_DIR, exist_ok=True)
     logger.info("Initializing enterprise SQLite database...")
@@ -6875,8 +7176,8 @@ def main() -> None:
     app = builder.build()
 
     # ثبت هندلرهای دستورات متنی
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("start", cmd_start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("help", cmd_help, filters=filters.ChatType.PRIVATE))
 
     # ثبت هندلر مرکزی تمام دکمه‌های شیشه‌ای
     app.add_handler(CallbackQueryHandler(callback_router))
@@ -6914,7 +7215,7 @@ def main() -> None:
             )
             await application.bot.send_message(chat_id=OWNER_ID, text=start_msg, parse_mode=ParseMode.HTML)
         except Exception as exc:
-            logger.warning("Could not send startup notification to owner: %s", exc)
+            logger.warning("Could not send startup notification (%s)", type(exc).__name__)
 
     async def stop_scheduler(application: Application) -> None:
         nonlocal scheduler_task
@@ -6929,7 +7230,11 @@ def main() -> None:
     app.post_shutdown = stop_scheduler
 
     logger.info("Bot is starting polling now...")
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    try:
+        app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    except InvalidToken:
+        logger.error("Telegram rejected the configured bot token.")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
