@@ -37,7 +37,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
@@ -98,17 +98,16 @@ try:
 except (TypeError, ValueError):
     OWNER_ID = 0
 
-BOT_VERSION = "4.0.0"
+BOT_VERSION = "4.0.1"
 DEFAULT_TIMEZONE = "Asia/Tehran"
 
 # مسیرهای محلی ذخیره‌سازی داده‌ها و بکاپ
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "channel_manager_pro.db")
-BACKUP_DIR = os.path.join(BASE_DIR, "backups")
-EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
+DATA_DIR = os.path.join(BASE_DIR, os.getenv("CHANNEL_MANAGER_DATA_DIR", "").strip() or "data")
+DB_PATH = os.path.join(DATA_DIR, "channel_manager_pro.db")
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+EXPORTS_DIR = os.path.join(DATA_DIR, "exports")
 
-os.makedirs(BACKUP_DIR, exist_ok=True)
-os.makedirs(EXPORTS_DIR, exist_ok=True)
 
 # تنظیمات لاگینگ امنیتی و سیستمی
 logging.basicConfig(
@@ -383,7 +382,7 @@ def parse_relative_or_scheduled_time(user_input: str) -> Optional[datetime.datet
 
     # ۳. الگوی شمسی کامل: 1405/08/25 14:30
     m_jalali = re.match(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})\s+(\d{1,2}):(\d{2})$", s)
-    if m_jalali:
+    if m_jalali and int(m_jalali.group(1)) < 1700:
         jy = int(m_jalali.group(1))
         jm = int(m_jalali.group(2))
         jd = int(m_jalali.group(3))
@@ -617,6 +616,7 @@ def init_database(db_file: Optional[str] = None) -> None:
             locked_at TEXT,
             retry_count INTEGER NOT NULL DEFAULT 0,
             max_retries INTEGER NOT NULL DEFAULT 3,
+            approved_by INTEGER,
             status TEXT NOT NULL DEFAULT 'pending',
             FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
         );
@@ -936,6 +936,9 @@ def init_database(db_file: Optional[str] = None) -> None:
             con.execute("ALTER TABLE channel_settings ADD COLUMN delegate_writer_approvals INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+
+        if not any(row["name"] == "approved_by" for row in con.execute("PRAGMA table_info(scheduled_posts)")):
+            con.execute("ALTER TABLE scheduled_posts ADD COLUMN approved_by INTEGER")
 
         # Legacy inbox records belong to the global owner until explicitly reassigned.
         con.execute("UPDATE received_posts SET user_id=? WHERE user_id=0", (OWNER_ID,))
@@ -2120,7 +2123,7 @@ async def scheduler_worker_loop(app: Application) -> None:
                 con.execute("UPDATE scheduled_posts SET is_locked=0, locked_at=NULL WHERE status='pending' AND is_locked=1 AND locked_at IS NOT NULL AND locked_at < ?", (stale_before,))
                 # Claim due jobs under a write lock so two workers cannot publish the same post.
                 due_jobs = con.execute("""
-                    SELECT s.id as job_id, s.post_id, s.retry_count, s.max_retries
+                    SELECT s.id as job_id, s.post_id, s.retry_count, s.max_retries, s.approved_by
                     FROM scheduled_posts s
                     JOIN posts p ON p.id = s.post_id
                     WHERE s.status='pending' AND s.is_locked=0 AND s.scheduled_at <= ?
@@ -2145,16 +2148,19 @@ async def scheduler_worker_loop(app: Application) -> None:
                 logger.info("Scheduler executing job %s for post %s", jid, pid)
                 try:
                     author, channel_ids = _post_author_and_channels(pid)
-                    if not author or not channel_ids or not all(
-                        is_channel_owner(author, cid) or has_channel_permission(author, cid, "can_schedule")
-                        for cid in channel_ids
+                    approver = job["approved_by"]
+                    scheduler = approver if approver is not None else author
+                    if (
+                        not author or not scheduler or not channel_ids
+                        or not all(has_channel_permission(scheduler, cid, "can_schedule") for cid in channel_ids)
+                        or (approver is not None and not can_access_post(author, pid, "view"))
                     ):
                         with db_session() as con:
                             con.execute("UPDATE scheduled_posts SET status='cancelled', is_locked=0, locked_at=NULL WHERE id=?", (jid,))
                             con.execute("UPDATE posts SET status='cancelled', updated_at=? WHERE id=?", (now_utc_str(), pid))
                         await notify_channel_owners(app.bot, channel_ids, f"⚠️ زمان‌بندی پست <code>#{pid}</code> لغو شد؛ مجوز زمان‌بندی نویسنده در یکی از کانال‌ها دیگر فعال نیست.")
                         continue
-                    res = await execute_multi_channel_publish(app.bot, pid, actor_id=author)
+                    res = await execute_multi_channel_publish(app.bot, pid, actor_id=scheduler)
                     if res.get("status") == "busy":
                         with db_session() as con:
                             next_try = (now_utc() + datetime.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2855,7 +2861,10 @@ def authorize_callback_action(data: str, user_id: int) -> Tuple[bool, str]:
                         return True, ""
                     return (can_access_post(user_id, pid, "can_publish"), "شما مجوز انتشار مستقیم این پست را ندارید.")
                 if parts[1] == "schedule_ask":
-                    return (can_access_post(user_id, pid, "can_schedule"), "شما مجوز زمان‌بندی این پست را ندارید.")
+                    may_request = can_access_post(user_id, pid, "edit_own") and can_access_post(
+                        user_id, pid, "can_submit_for_approval"
+                    )
+                    return (may_request or can_access_post(user_id, pid, "can_schedule"), "شما مجوز زمان‌بندی این پست را ندارید.")
                 return (can_access_post(user_id, pid, "edit_own") or can_access_post(user_id, pid, "can_edit_posts") or (parts[1] == "preview" and can_access_post(user_id, pid, "view")), "شما به این پست دسترسی ندارید.")
         if prefix == "bb" and len(parts) >= 3:
             pid = int(parts[2])
@@ -4772,8 +4781,8 @@ async def _handle_callback_section_13(update, context, query, uid: int, data: st
             con.execute("UPDATE posts SET status='scheduled', updated_at=? WHERE id=?", (now_utc_str(), post_id))
 
         await query.answer("⏳ در حال انتشار در کانال‌ها...")
-        res = await publish_post_to_channels(context.bot, post_id)
-        if res["success"]:
+        res = await publish_post_to_channels(context.bot, post_id, actor_id=uid)
+        if res["ok"]:
             # اعلان به نویسنده
             try:
                 await context.bot.send_message(
@@ -4807,9 +4816,17 @@ async def _handle_callback_section_13(update, context, query, uid: int, data: st
             if not post or post["status"] != "pending_approval":
                 await query.answer("این پست قبلاً پردازش شده است.", show_alert=True)
                 return True
-            sched_time = post["scheduled_time"] or now_ts
+            job = con.execute(
+                "SELECT scheduled_at FROM scheduled_posts WHERE post_id=? AND status='pending_approval'", (post_id,)
+            ).fetchone()
+            if not job:
+                await query.answer("درخواست زمان‌بندی پیدا نشد.", show_alert=True)
+                return True
+            sched_time = job["scheduled_at"]
             con.execute("UPDATE posts SET status='scheduled', updated_at=? WHERE id=?", (now_ts, post_id))
-            con.execute("UPDATE scheduled_posts SET status='pending', updated_at=? WHERE post_id=?", (now_ts, post_id))
+            con.execute(
+                "UPDATE scheduled_posts SET status='pending', approved_by=? WHERE post_id=?", (uid, post_id)
+            )
 
         try:
             await context.bot.send_message(
@@ -5609,7 +5626,6 @@ async def _handle_callback_section_21(update, context, query, uid: int, data: st
             "👨‍💻 <b>توسعه‌دهنده و سازنده سامانه:</b> @OUNEN\n"
             "🔹 <b>پلتفرم:</b> Python 3.11+ | PTB 21.9+ | SQLite WAL\n"
             "🛡 <b>طراحی امنیت:</b> Zero-Trust Architecture\n"
-            f"👑 <b>مالک سراسری سیستم:</b> <code>{OWNER_ID}</code>\n\n"
             "این سامانه با هدف ارائه بالاترین سطح پایداری و امنیت برای مدیریت همزمان ده‌ها کانال تلگرام طراحی شده است."
         )
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[btn("⬅️ بازگشت به فهرست راهنما", "hlp:menu")]]))
@@ -5996,10 +6012,17 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
         return True
 
     # ۵. استودیوی تولید محتوا (Composer Session)
-    if state == "cp_session":
+    if state in {"cp_session", "cp_wait_media_or_text"}:
         pid = int(s_data.get("post_id") or 0)
-        if not can_access_post(uid, pid, "can_compose"):
+        creating = state == "cp_session"
+        target_ids = s_data.get("target_channel_ids", []) if creating else []
+        if creating:
+            authorized = target_ids and all(has_channel_permission(uid, cid, "can_compose") for cid in target_ids)
+        else:
+            authorized = can_access_post(uid, pid, "edit_own") or can_access_post(uid, pid, "can_edit_posts")
+        if not authorized:
             clear_user_state(uid)
+            await msg.reply_text("⛔️ مجوز ساخت یا ویرایش این پست را ندارید.")
             return True
 
         text_content = msg.text or msg.caption or ""
@@ -6025,20 +6048,49 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
             media_fid = msg.animation.file_id
             m_type = "animation"
 
-        with db_session() as con:
-            con.execute("UPDATE posts SET text_content=?, content_type=?, updated_at=? WHERE id=?", (text_content, m_type, now_utc_str(), pid))
-            if media_fid:
-                con.execute("DELETE FROM post_media WHERE post_id=?", (pid,))
-                con.execute("INSERT INTO post_media(post_id, media_type, file_id, sequence_order) VALUES(?, ?, ?, 0)", (pid, m_type, media_fid))
+        if not (text_content.strip() or media_fid):
+            await msg.reply_text("لطفاً متن یا یک رسانه پشتیبانی‌شده ارسال کنید.")
+            return True
 
-        await show_compose_hub(None, pid, uid, message_obj=msg)
+        now_ts = now_utc_str()
+        with db_session() as con:
+            if creating:
+                cur = con.execute(
+                    "INSERT INTO posts(author_id, content_type, text_content, created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+                    (uid, m_type, text_content, now_ts, now_ts),
+                )
+                pid = cur.lastrowid
+                con.executemany(
+                    "INSERT INTO post_targets(post_id, channel_id) VALUES(?, ?)",
+                    [(pid, cid) for cid in target_ids],
+                )
+                saved = True
+            else:
+                cur = con.execute(
+                    "UPDATE posts SET text_content=?, content_type=?, updated_at=? WHERE id=? AND status='draft'",
+                    (text_content, m_type, now_ts, pid),
+                )
+                saved = cur.rowcount > 0
+                if saved:
+                    con.execute("DELETE FROM post_media WHERE post_id=?", (pid,))
+            if saved and media_fid:
+                con.execute(
+                    "INSERT INTO post_media(post_id, media_type, file_id) VALUES(?, ?, ?)",
+                    (pid, m_type, media_fid),
+                )
+
+        clear_user_state(uid)
+        if saved:
+            await show_compose_hub(msg, pid, uid)
+        else:
+            await msg.reply_text("این پست دیگر در وضعیت پیش‌نویس نیست.")
         return True
 
     # ۶. زمان‌بندی انتشار پست
-    if state == "cp_wait_sched_time":
+    if state in {"cp_wait_sched_time", "sch_wait_resched_time"}:
         pid = int(s_data.get("post_id") or 0)
         raw = (msg.text or "").strip()
-        dt_utc = parse_persian_or_iso_datetime(raw)
+        dt_utc = parse_relative_or_scheduled_time(raw)
         if not dt_utc:
             await msg.reply_text("❌ فرمت تاریخ و ساعت واردشده معتبر نیست. لطفاً مجدداً مطابق نمونه ارسال فرمایید:")
             return True
@@ -6050,22 +6102,61 @@ async def _handle_message_state_machine(update, context, msg, uid: int, user, ro
         now_ts = now_utc_str()
         sched_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
 
+        if state == "sch_wait_resched_time":
+            if not can_access_post(uid, pid, "can_schedule"):
+                clear_user_state(uid)
+                await msg.reply_text("⛔️ مجوز تغییر زمان این پست را ندارید.")
+                return True
+            with db_session() as con:
+                cur = con.execute(
+                    """UPDATE scheduled_posts SET scheduled_at=?
+                    WHERE post_id=? AND status='pending' AND is_locked=0
+                      AND EXISTS (SELECT 1 FROM posts WHERE id=? AND status IN ('scheduled', 'partial', 'failed'))""",
+                    (sched_str, pid, pid),
+                )
+                rescheduled = cur.rowcount > 0
+                if rescheduled:
+                    con.execute("UPDATE posts SET scheduled_time=?, updated_at=? WHERE id=?", (sched_str, now_ts, pid))
+            clear_user_state(uid)
+            await msg.reply_text(
+                f"✅ زمان جدید: {utc_to_local_str(sched_str)}" if rescheduled
+                else "این پست دیگر در صف قابل تغییر نیست."
+            )
+            return True
+
         # اگر کاربر نویسنده است، پست در وضعیت pending_approval قرار می‌گیرد و به مالک اطلاع‌رسانی می‌شود
         post_targets = get_post_channel_ids(pid)
         primary_cid = post_targets[0] if post_targets else 0
         user_ch_role = get_user_channel_role(uid, primary_cid) if primary_cid else "guest"
         is_writer = (user_ch_role == "writer")
 
+        authorized = (
+            can_access_post(uid, pid, "edit_own") and can_access_post(uid, pid, "can_submit_for_approval")
+            if is_writer else can_access_post(uid, pid, "can_schedule")
+        )
+        if not post_targets or not authorized:
+            clear_user_state(uid)
+            await msg.reply_text("⛔️ مجوز زمان‌بندی این پست را ندارید.")
+            return True
+
         new_status = "pending_approval" if is_writer else "scheduled"
         sched_status = "pending_approval" if is_writer else "pending"
 
         with db_session() as con:
-            con.execute("UPDATE posts SET status=?, scheduled_time=?, updated_at=? WHERE id=?", (new_status, sched_str, now_ts, pid))
-            con.execute("""
-                INSERT INTO scheduled_posts(post_id, scheduled_at, status, created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?)
-                ON CONFLICT(post_id) DO UPDATE SET scheduled_at=excluded.scheduled_at, status=excluded.status, updated_at=excluded.updated_at
-            """, (pid, sched_str, sched_status, now_ts, now_ts))
+            updated = con.execute(
+                "UPDATE posts SET status=?, scheduled_time=?, updated_at=? WHERE id=? AND status='draft'",
+                (new_status, sched_str, now_ts, pid),
+            )
+            if updated.rowcount:
+                con.execute(
+                    "INSERT INTO scheduled_posts(post_id, scheduled_at, status) VALUES(?, ?, ?)",
+                    (pid, sched_str, sched_status),
+                )
+
+        if not updated.rowcount:
+            clear_user_state(uid)
+            await msg.reply_text("این پست دیگر در وضعیت پیش‌نویس نیست.")
+            return True
 
         clear_user_state(uid)
         local_time_fa = utc_to_local_str(sched_str)
@@ -6773,6 +6864,8 @@ def main() -> None:
         sys.exit(1)
 
     # مقداردهی اولیه پایگاه داده
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    os.makedirs(EXPORTS_DIR, exist_ok=True)
     logger.info("Initializing enterprise SQLite database...")
     init_database()
     logger.info("Database schema initialized successfully.")
@@ -6797,13 +6890,16 @@ def main() -> None:
     # ثبت مدیریت مرکزی خطاها
     app.add_error_handler(error_handler)
 
+    scheduler_task: Optional[asyncio.Task] = None
+
     async def on_startup(application: Application) -> None:
         """رویداد راه‌اندازی اولیه و اجرای تسک‌های پس‌زمینه"""
         me = await application.bot.get_me()
         logger.info("Bot successfully authenticated as @%s (%s)", me.username, me.id)
 
         # راه‌اندازی تسک ورکر زمان‌بندی در پس‌زمینه
-        asyncio.create_task(scheduler_worker_loop(application))
+        nonlocal scheduler_task
+        scheduler_task = asyncio.create_task(scheduler_worker_loop(application))
 
         # ارسال پیام اعلام آماده‌باش به مالک سیستم
         try:
@@ -6820,7 +6916,17 @@ def main() -> None:
         except Exception as exc:
             logger.warning("Could not send startup notification to owner: %s", exc)
 
+    async def stop_scheduler(application: Application) -> None:
+        nonlocal scheduler_task
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await scheduler_task
+            scheduler_task = None
+
     app.post_init = on_startup
+    app.post_stop = stop_scheduler
+    app.post_shutdown = stop_scheduler
 
     logger.info("Bot is starting polling now...")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
