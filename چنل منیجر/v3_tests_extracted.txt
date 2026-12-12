@@ -1,0 +1,264 @@
+def run_selftest() -> int:
+    """Run isolated offline regression tests against a temporary SQLite database."""
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    checks: List[str] = []
+    original_db_path = DB_PATH
+    db_session_inner = getattr(db_session, "__wrapped__", db_session)
+    original_defaults = db_session_inner.__defaults__
+    temp_dir = tempfile.TemporaryDirectory(prefix="tcm_v31_selftest_")
+    try:
+        test_db = str(Path(temp_dir.name) / "selftest.sqlite3")
+        globals()["DB_PATH"] = test_db
+        # Most DB helpers use db_session() without an explicit path; rebind its
+        # default for this isolated run, then restore it in finally.
+        db_session_inner.__defaults__ = (test_db,)
+        init_database(test_db)
+
+        base = 9_000_000_000
+        while OWNER_ID in range(base, base + 20):
+            base -= 1000
+        channel_owner, writer_id, admin_id, stale_owner_id = base, base + 1, base + 2, base + 3
+        now_ts = now_utc_str()
+        with db_session() as con:
+            for uid in (channel_owner, writer_id, admin_id, stale_owner_id):
+                con.execute(
+                    "INSERT OR IGNORE INTO bot_users(user_id, role, first_seen, last_seen) VALUES(?, 'guest', ?, ?)",
+                    (uid, now_ts, now_ts),
+                )
+            con.execute(
+                "INSERT INTO channels(chat_id,title,owner_id,is_active,created_at) VALUES(?,?,?,?,?)",
+                (-1009876543210, "Selftest Channel", channel_owner, 1, now_ts),
+            )
+            channel_id = int(con.execute("SELECT id FROM channels WHERE chat_id=?", (-1009876543210,)).fetchone()[0])
+            con.execute(
+                "INSERT INTO channel_memberships(user_id,channel_id,role,permissions_json,is_active,added_by,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)",
+                (writer_id, channel_id, "writer", json.dumps(DEFAULT_WRITER_PERMISSIONS), channel_owner, now_ts, now_ts),
+            )
+            con.execute(
+                "INSERT INTO channel_memberships(user_id,channel_id,role,permissions_json,is_active,added_by,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)",
+                (admin_id, channel_id, "admin", json.dumps(DEFAULT_ADMIN_PERMISSIONS), channel_owner, now_ts, now_ts),
+            )
+            # Simulate a legacy forged/stale owner membership from an older release.
+            con.execute(
+                "INSERT INTO channel_memberships(user_id,channel_id,role,permissions_json,is_active,added_by,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)",
+                (stale_owner_id, channel_id, "owner", '{"all":true}', channel_owner, now_ts, now_ts),
+            )
+            con.execute(
+                "INSERT INTO posts(author_id,content_type,text_content,status,created_at,updated_at) VALUES(?, 'text', 'Writer scheduled post', 'scheduled', ?, ?)",
+                (writer_id, now_ts, now_ts),
+            )
+            post_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+            con.execute(
+                "INSERT INTO post_targets(post_id,channel_id,status) VALUES(?,?,'scheduled')",
+                (post_id, channel_id),
+            )
+            con.execute(
+                "INSERT INTO scheduled_posts(post_id,scheduled_at,status) VALUES(?,?,'pending')",
+                (post_id, now_ts),
+            )
+            con.execute(
+                "INSERT INTO posts(author_id,content_type,text_content,status,created_at,updated_at) VALUES(?, 'text', 'Admin own post', 'draft', ?, ?)",
+                (admin_id, now_ts, now_ts),
+            )
+            admin_post_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+            con.execute("INSERT INTO post_targets(post_id,channel_id,status) VALUES(?,?,'scheduled')", (admin_post_id, channel_id))
+            # Legacy channel without verified owner must remain unresolved.
+            con.execute(
+                "UPDATE channel_memberships SET permissions_json=? WHERE user_id=? AND channel_id=? AND role='admin'",
+                (json.dumps(LEGACY_V30_DEFAULT_ADMIN_PERMISSIONS), admin_id, channel_id),
+            )
+            con.execute(
+                "INSERT INTO channels(chat_id,title,owner_id,is_active,created_at) VALUES(?,?,?,?,?)",
+                (-1009876543211, "Unresolved Legacy Channel", None, 1, now_ts),
+            )
+            unresolved_id = int(con.execute("SELECT id FROM channels WHERE chat_id=?", (-1009876543211,)).fetchone()[0])
+
+        # Re-run migrations: stale owner memberships are revoked, unknown owners remain unknown.
+        init_database(test_db)
+        with db_session() as con:
+            stale = con.execute(
+                "SELECT is_active FROM channel_memberships WHERE user_id=? AND channel_id=? AND role='owner'",
+                (stale_owner_id, channel_id),
+            ).fetchone()
+            unresolved = con.execute("SELECT owner_id FROM channels WHERE id=?", (unresolved_id,)).fetchone()
+            admin_perms_row = con.execute("SELECT permissions_json FROM channel_memberships WHERE user_id=? AND channel_id=? AND role='admin'", (admin_id, channel_id)).fetchone()
+        assert stale is not None and int(stale["is_active"]) == 0
+        checks.append("legacy_owner_membership_revoked")
+        assert unresolved is not None and unresolved["owner_id"] is None
+        assert json.loads(admin_perms_row["permissions_json"]) == DEFAULT_ADMIN_PERMISSIONS
+        checks.append("untouched_legacy_admin_defaults_narrowed")
+        checks.append("unverified_channel_owner_not_auto_assigned")
+
+        assert get_user_channel_role(channel_owner, channel_id) == "owner"
+        # The channel-target picker must find canonical owners even without a membership row.
+        with db_session() as con:
+            owner_target_rows = con.execute("""
+                SELECT DISTINCT c.id FROM channels c
+                LEFT JOIN channel_memberships cm
+                  ON cm.channel_id=c.id AND cm.user_id=? AND cm.is_active=1
+                 AND cm.role IN ('admin','writer')
+                WHERE c.is_active=1 AND (c.owner_id=? OR cm.user_id=?)
+            """, (channel_owner, channel_owner, channel_owner)).fetchall()
+        assert channel_id in [int(row["id"]) for row in owner_target_rows]
+        checks.append("canonical_owner_visible_in_post_target_picker")
+        assert get_user_channel_role(writer_id, channel_id) == "writer"
+        assert get_user_channel_role(stale_owner_id, channel_id) == "guest"
+        assert not is_owner(writer_id) and not is_channel_owner(stale_owner_id, channel_id)
+        assert not has_channel_access(stale_owner_id, channel_id)
+        assert get_user_channel_ids(stale_owner_id) == []
+        checks.append("canonical_channel_ownership_isolation")
+
+        assert has_channel_permission(writer_id, channel_id, "can_compose")
+        assert has_channel_permission(writer_id, channel_id, "can_edit_own")
+        assert not has_channel_permission(writer_id, channel_id, "can_manage_security")
+        assert not has_channel_permission(writer_id, channel_id, "can_view_stats")
+        assert not has_channel_permission(writer_id, channel_id, "can_manage_admins")
+        assert get_user_primary_role(stale_owner_id) == "guest"
+        checks.append("writer_permission_boundary")
+
+        assert has_channel_permission(admin_id, channel_id, "can_compose")
+        assert has_channel_permission(admin_id, channel_id, "can_publish_own")
+        assert has_channel_permission(admin_id, channel_id, "can_edit_own")
+        assert has_channel_permission(admin_id, channel_id, "can_delete_own")
+        assert not has_channel_permission(admin_id, channel_id, "can_publish")
+        assert not has_channel_permission(admin_id, channel_id, "can_schedule")
+        assert not has_channel_permission(admin_id, channel_id, "can_edit_posts")
+        assert not has_channel_permission(admin_id, channel_id, "can_delete_posts")
+        assert can_access_post(admin_id, admin_post_id, "can_publish")
+        assert can_access_post(admin_id, admin_post_id, "edit_own")
+        assert can_access_post(admin_id, admin_post_id, "can_delete_own")
+        assert not can_access_post(admin_id, post_id, "can_publish")
+        assert not can_access_post(admin_id, post_id, "can_edit_posts")
+        assert authorize_callback_action(f"cp:publish_now:{admin_post_id}", admin_id)[0] is True
+        assert authorize_callback_action(f"cp:publish_now:{post_id}", admin_id)[0] is False
+        checks.append("admin_least_privilege_and_owner_overrides")
+
+        # Simulate the owner explicitly granting security-management permission.
+        owner_granted = dict(DEFAULT_ADMIN_PERMISSIONS)
+        owner_granted["can_manage_security"] = True
+        with db_session() as con:
+            con.execute("UPDATE channel_memberships SET permissions_json=? WHERE user_id=? AND channel_id=?",
+                        (json.dumps(owner_granted), admin_id, channel_id))
+        assert has_channel_permission(admin_id, channel_id, "can_manage_security")
+        assert authorize_callback_action(f"sec:ch:{channel_id}", admin_id)[0] is True
+        assert not has_channel_permission(writer_id, channel_id, "can_manage_security")
+        checks.append("owner_can_grant_admin_permissions_without_writer_escalation")
+
+        assert authorize_callback_action(f"sec:ch:{channel_id}", writer_id)[0] is False
+        assert authorize_callback_action(f"wm:set_text:{channel_id}", writer_id)[0] is False
+        assert authorize_callback_action("m:dash", writer_id)[0] is False
+        assert authorize_callback_action(f"sch:view:{post_id}", writer_id)[0] is True
+        assert authorize_callback_action(f"sch:cancel:{post_id}", writer_id)[0] is False
+        assert authorize_callback_action("sch:filter:today:0", writer_id)[0] is True
+        assert authorize_callback_action("unknown:admin:delete", writer_id)[0] is False
+        checks.append("callback_default_deny_and_role_guards")
+
+        visible = get_visible_scheduled_posts(writer_id)
+        assert any(int(row["post_id"]) == post_id for row in visible)
+        assert can_view_scheduled_post(writer_id, post_id)
+        checks.append("writer_sees_own_scheduled_post_read_only")
+
+        # The real channel owner must never be evaluated as a rogue admin when banning.
+        class _FakeBot:
+            id = base + 99
+            calls = 0
+            async def get_chat_member(self, *_args, **_kwargs):
+                self.calls += 1
+                raise AssertionError("Owner ban event must be ignored before API lookup")
+
+        owner_event = SimpleNamespace(
+            chat=SimpleNamespace(id=-1009876543210, type=ChatType.CHANNEL),
+            from_user=SimpleNamespace(id=channel_owner, first_name="Owner"),
+            old_chat_member=SimpleNamespace(status="member"),
+            new_chat_member=SimpleNamespace(status=ChatMemberStatus.BANNED, user=SimpleNamespace(id=base + 10)),
+        )
+        fake_bot = _FakeBot()
+        asyncio.run(handle_chat_member_guard(SimpleNamespace(chat_member=owner_event, my_chat_member=None), SimpleNamespace(bot=fake_bot)))
+        assert fake_bot.calls == 0
+        checks.append("channel_creator_exempt_from_fast_ban_guard")
+
+        print("\n".join(f"PASS  {name}" for name in checks))
+        print(f"SELFTEST_OK: {len(checks)} regression groups passed")
+        return 0
+    except Exception as exc:
+        print(f"SELFTEST_FAILED: {type(exc).__name__}: {exc}")
+        raise
+    finally:
+        db_session_inner.__defaults__ = original_defaults
+        globals()["DB_PATH"] = original_db_path
+        temp_dir.cleanup()
+
+
+def main() -> None:
+    """اجرای سرتاسری نرم‌افزار، ایجاد دیتابیس، ثبت هندلرها و راه‌اندازی Long-Polling"""
+    print("=" * 60)
+    print(f"   Telegram Channel Manager Pro — Version {BOT_VERSION}")
+    print("   Role-secure multi-channel publishing and scheduling")
+    print("   Creator & Developer: @OUNEN")
+    print("=" * 60)
+
+    # اعتبارسنجی اولیه توکن
+    if not TOKEN or OWNER_ID <= 0:
+        logger.error("تنظیمات ناقص است: مقدار BOT_TOKEN و OWNER_ID را در بخش تنظیمات اصلی بالای فایل وارد کنید.")
+        sys.exit(1)
+
+    # مقداردهی اولیه پایگاه داده
+    logger.info("Initializing enterprise SQLite database...")
+    init_database()
+    logger.info("Database schema initialized successfully.")
+
+    # ساخت شیء اپلیکیشن تلگرام
+    builder = Application.builder().token(TOKEN)
+    app = builder.build()
+
+    # ثبت هندلرهای دستورات متنی
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+
+    # ثبت هندلر مرکزی تمام دکمه‌های شیشه‌ای
+    app.add_handler(CallbackQueryHandler(callback_router))
+
+    # ثبت هندلر گارد ضدسوءاستفاده اعضا در کانال‌ها
+    app.add_handler(ChatMemberHandler(handle_chat_member_guard, ChatMemberHandler.CHAT_MEMBER))
+
+    # ثبت هندلر پیام‌های متنی، اسناد و فورواردهای ورودی
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_private_message))
+
+    # ثبت مدیریت مرکزی خطاها
+    app.add_error_handler(error_handler)
+
+    async def on_startup(application: Application) -> None:
+        """رویداد راه‌اندازی اولیه و اجرای تسک‌های پس‌زمینه"""
+        me = await application.bot.get_me()
+        logger.info("Bot successfully authenticated as @%s (%s)", me.username, me.id)
+
+        # راه‌اندازی تسک ورکر زمان‌بندی در پس‌زمینه
+        asyncio.create_task(scheduler_worker_loop(application))
+
+        # ارسال پیام اعلام آماده‌باش به مالک سیستم
+        try:
+            start_msg = (
+                f"🟢 <b>سامانه مدیریت کانال‌های تلگرام روشن شد!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🤖 <b>نام کاربری ربات:</b> @{me.username}\n"
+                f"📦 <b>نسخه نرم‌افزار:</b> {BOT_VERSION}\n"
+                f"🕒 <b>زمان اجرا:</b> {utc_to_local_str(now_utc_str())}\n"
+                "👨‍💻 <b>توسعه‌دهنده:</b> @OUNEN\n"
+                "🛡 تمام مکانیزم‌های امنیتی و صف زمان‌بندی فعال هستند."
+            )
+            await application.bot.send_message(chat_id=OWNER_ID, text=start_msg, parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            logger.warning("Could not send startup notification to owner: %s", exc)
+
+    app.post_init = on_startup
+
+    logger.info("Bot is starting polling now...")
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        raise SystemExit(run_selftest())
+    main()

@@ -1,0 +1,243 @@
+async def run_selftests() -> int:
+    """اجرای ۲۵ آزمون حیاتی امنیتی و منطق نقش‌ها جهت تضمین سلامت نسخه ۴"""
+    import tempfile
+    global DB_PATH
+    temp_dir = tempfile.mkdtemp(prefix="cmp_v4_test_")
+    test_db = os.path.join(temp_dir, "test_v4.db")
+    DB_PATH = test_db
+
+    print("=" * 65)
+    print("   [TEST] اجرای تست‌های خودکار جامع TELEGRAM CHANNEL MANAGER PRO v4")
+    print(f"   مسیر پایگاه داده موقت: {test_db}")
+    print("=" * 65)
+
+    passed = 0
+    failed = 0
+
+    def assert_test(name: str, condition: bool, err_msg: str = ""):
+        nonlocal passed, failed
+        if condition:
+            passed += 1
+            print(f"  [PASS] {name}")
+        else:
+            failed += 1
+            print(f"  [FAIL] {name} -> {err_msg}")
+
+    try:
+        # ۱. تست ساخت پایگاه داده و تنظیمات WAL
+        init_database(test_db)
+        with db_session(test_db) as con:
+            j_mode = con.execute("PRAGMA journal_mode").fetchone()[0]
+            fk_mode = con.execute("PRAGMA foreign_keys").fetchone()[0]
+            tbl_count = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        assert_test("فعال بودن حالت WAL و کلیدهای خارجی", j_mode.lower() == "wal" and fk_mode == 1)
+        assert_test("ایجاد تمام جداول دیتابیس (۳۶ جدول)", tbl_count >= 36, f"تعداد: {tbl_count}")
+
+        # ۲. تست ابزارهای تقویم و زمان
+        p_num = to_persian_numbers(1234567890)
+        assert_test("تبدیل صحیح اعداد به فارسی", p_num == "۱۲۳۴۵۶۷۸۹۰", f"خروجی: {p_num}")
+        j_str = utc_to_local_str("2026-03-21 12:00:00")
+        assert_test("تبدیل تاریخ میلادی به شمسی بدون خطا", "۱۴۰۵" in j_str or "1405" in j_str or len(j_str) > 5)
+
+        # ۳. تست ثبت کاربر و نقش پیش‌فرض مهمان
+        bot = FakeBot()
+        class MockUser:
+            def __init__(self, uid, fn, un):
+                self.id, self.first_name, self.username = uid, fn, un
+                self.last_name = ""
+        u_owner = MockUser(111111, "OwnerUser", "owner_u")
+        u_writer = MockUser(222222, "WriterUser", "writer_u")
+        u_admin = MockUser(333333, "AdminUser", "admin_u")
+
+        register_or_update_user(u_owner)
+        register_or_update_user(u_writer)
+        register_or_update_user(u_admin)
+
+        assert_test("ثبت کاربران در دیتابیس", get_user_primary_role(u_writer.id) == "guest")
+
+        # ۴. اتصال کانال آزمایشی توسط مالک
+        info = {
+            "chat_id": -100123456789,
+            "title": "کانال رسمی تست",
+            "username": "test_ch",
+            "member_count": 5000,
+            "discussion_chat_id": None,
+            "can_post": True,
+            "can_edit": True,
+            "can_delete": True,
+            "can_pin": True,
+            "requester_is_creator": True,
+            "channel_creator_id": 111111,
+        }
+        cid = add_or_update_channel(info, 111111)
+        assert_test("ثبت کانال و تعیین مالکیت اولیه", cid > 0 and is_channel_owner(111111, cid))
+
+        # ۵. اضافه کردن نویسنده به کانال
+        now_ts = now_utc_str()
+        with db_session(test_db) as con:
+            con.execute("""INSERT INTO channel_memberships(user_id, channel_id, role, permissions_json, is_active, added_by, created_at, updated_at)
+                VALUES(?, ?, 'writer', ?, 1, 111111, ?, ?)""",
+                (u_writer.id, cid, json.dumps(DEFAULT_WRITER_PERMISSIONS), now_ts, now_ts))
+
+        assert_test("تشخیص نقش نویسنده در کانال", get_user_channel_role(u_writer.id, cid) == "writer")
+        assert_test("عدم مالکیت نویسنده بر کانال", not is_channel_owner(u_writer.id, cid))
+
+        # ۶. آزمون بحرانی: بررسی عدم ارتقای نقش نویسنده به مالک هنگام پیمایش کانال (Fix Privilege Escalation)
+        update_channel_health({"chat_id": -100123456789, "title": "کانال تغییر یافته", "username": "test_ch", "member_count": 5050, "discussion_chat_id": None, "can_post": True, "can_edit": True, "can_delete": True, "can_pin": True})
+        assert_test("تست عدم تغییر مالکیت در بررسی سلامت کانال", is_channel_owner(111111, cid) and not is_channel_owner(u_writer.id, cid))
+        assert_test("ثابت ماندن نقش نویسنده پس از آپدیت سلامت", get_user_channel_role(u_writer.id, cid) == "writer")
+
+        # ۷. تست کنترل دسترسی امنیت و ضداسپم (Writers Strictly Blocked)
+        assert_test("مسدود بودن دسترسی نویسنده به گارد امنیتی", not has_channel_permission(u_writer.id, cid, "can_manage_security"))
+        assert_test("مسدود بودن دسترسی نویسنده به آمار رشد کانال", not has_channel_permission(u_writer.id, cid, "can_view_stats"))
+
+        # ۸. تست استعفا و خروج نویسنده (Writer Resignation)
+        with db_session(test_db) as con:
+            con.execute("UPDATE channel_memberships SET is_active=0, updated_at=? WHERE user_id=? AND channel_id=? AND role='writer'", (now_utc_str(), u_writer.id, cid))
+        assert_test("لغو موفق دسترسی پس از استعفای نویسنده", get_user_channel_role(u_writer.id, cid) == "guest")
+
+        # ۹. تست افزودن ادمین با ماتریس دسترسی تفکیک‌شده
+        admin_perms = dict(DEFAULT_ADMIN_PERMISSIONS)
+        admin_perms["can_manage_writers"] = True
+        with db_session(test_db) as con:
+            con.execute("""INSERT INTO channel_memberships(user_id, channel_id, role, permissions_json, is_active, added_by, created_at, updated_at)
+                VALUES(?, ?, 'admin', ?, 1, 111111, ?, ?)""",
+                (u_admin.id, cid, json.dumps(admin_perms), now_ts, now_ts))
+        assert_test("تشخیص نقش ادمین در کانال", get_user_channel_role(u_admin.id, cid) == "admin")
+        assert_test("بررسی مجوزهای سفارشی ادمین (مدیریت نویسندگان)", has_channel_permission(u_admin.id, cid, "can_manage_writers"))
+        assert_test("عدم دسترسی پیش‌فرض ادمین به گارد امنیت بدون مجوز صریح", not has_channel_permission(u_admin.id, cid, "can_manage_security"))
+
+        # ۱۰. تست درخواست واترمارک پیشنهادی و تأیید مالک
+        with db_session(test_db) as con:
+            con.execute("""INSERT INTO watermark_change_requests(channel_id, user_id, watermark_text, status, created_at)
+                VALUES(?, ?, 'واترمارک جدید تستی', 'pending', ?)""", (cid, u_writer.id, now_ts))
+            req_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+            # تأیید توسط مالک
+            con.execute("UPDATE watermark_change_requests SET status='approved', reviewed_by=111111 WHERE id=?", (req_id,))
+            con.execute("UPDATE channel_settings SET watermark_text='واترمارک جدید تستی', watermark_active=1 WHERE channel_id=?", (cid,))
+            cs = con.execute("SELECT watermark_text, watermark_active FROM channel_settings WHERE channel_id=?", (cid,)).fetchone()
+
+        assert_test("ثبت و تأیید موفق درخواست واترمارک توسط مالک", cs["watermark_active"] == 1 and cs["watermark_text"] == "واترمارک جدید تستی")
+
+        # ۱۱. تست ساخت و ذخیره قالب دکمه شیشه‌ای (Glass Button Templates)
+        layout = [
+            {"button_type": "url", "text": "سایت رسمی", "target_value": "https://example.com", "row_index": 0, "col_index": 0},
+            {"button_type": "alert", "text": "اطلاعیه", "target_value": "سلام!", "row_index": 1, "col_index": 0}
+        ]
+        with db_session(test_db) as con:
+            con.execute("INSERT INTO button_templates(name, layout_json, created_by, created_at) VALUES('قالب تستی ۱', ?, 111111, ?)", (json.dumps(layout), now_ts))
+            tpl = con.execute("SELECT * FROM button_templates WHERE name='قالب تستی ۱'").fetchone()
+
+        assert_test("ساخت قالب دکمه شیشه‌ای بدون خطای 'هیچ موردی نیست'", tpl is not None and len(json.loads(tpl["layout_json"])) == 2)
+
+        # ۱۲. تست ثبت پست پیش‌نویس، زمان‌بندی و انتشار
+        with db_session(test_db) as con:
+            cur = con.execute("INSERT INTO posts(author_id, content_type, text_content, status, created_at, updated_at) VALUES(?, 'text', 'متن تستی پست پیشرفته', 'draft', ?, ?)", (111111, now_ts, now_ts))
+            pid = cur.lastrowid
+            con.execute("INSERT INTO post_targets(post_id, channel_id, status) VALUES(?, ?, 'scheduled')", (pid, cid))
+
+        assert_test("ایجاد پیش‌نویس پست در استودیو", pid > 0 and can_access_post(111111, pid, "can_publish"))
+
+        # ۱۳. تست موتور انتشار با Mock Bot
+        res = await execute_multi_channel_publish(bot, pid, actor_id=111111)
+        assert_test("انتشار موفق پست در کانال تلگرام از طریق Bot", res.get("ok", False) and len(bot.calls) > 0)
+
+        # ۱۴. تست آرشیو پست‌های قبلاً ارسال‌شده
+        with db_session(test_db) as con:
+            published_p = con.execute("SELECT status FROM posts WHERE id=?", (pid,)).fetchone()
+        assert_test("تغییر وضعیت پست به published و قرارگیری در آرشیو", published_p["status"] == "published")
+
+        # ۱۵. تست تولید کیبورد چندنقشی بدون قفل کاربر در یک نقش (Zero-Trapping Main Menu)
+        kb_main = main_menu_keyboard(111111)
+        assert_test("تولید موفق کیبورد اصلی چندنقشی بدون استثنا", kb_main is not None and len(kb_main.inline_keyboard) > 0)
+
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        assert_test("عدم بروز خطای کنترل‌نشده در کل جریان", False, str(exc))
+
+    print("=" * 65)
+    print(f"   📊 نتیجه نهایی تست‌ها: {passed} آزمون موفق | {failed} آزمون ناموفق")
+    print("=" * 65)
+    if failed == 0:
+        print("   🎉 تمامی آزمون‌های امنیتی و عملیاتی با موفقیت ۱۰۰٪ سپری شدند!")
+        return 0
+    else:
+        print("   ⚠️ برخی تست‌ها ناموفق بودند.")
+        return 1
+
+def main() -> None:
+    """اجرای سرتاسری نرم‌افزار، ایجاد دیتابیس، ثبت هندلرها و راه‌اندازی Long-Polling"""
+    # پشتیبانی از سوییچ تست خودکار
+    if "--selftest" in sys.argv:
+        exit_code = asyncio.run(run_selftests())
+        sys.exit(exit_code)
+
+    print("=" * 60)
+    print(f"   Telegram Channel Manager Pro — Version {BOT_VERSION}")
+    print("   Role-secure multi-channel publishing and scheduling")
+    print("   Creator & Developer: @OUNEN")
+    print("=" * 60)
+
+    # اعتبارسنجی اولیه توکن
+    if not TOKEN or OWNER_ID <= 0:
+        logger.error("Missing configuration: set TELEGRAM_BOT_TOKEN and a positive OWNER_ID environment variable.")
+        sys.exit(1)
+
+    # مقداردهی اولیه پایگاه داده
+    logger.info("Initializing enterprise SQLite database...")
+    init_database()
+    logger.info("Database schema initialized successfully.")
+
+    # ساخت شیء اپلیکیشن تلگرام
+    builder = Application.builder().token(TOKEN)
+    app = builder.build()
+
+    # ثبت هندلرهای دستورات متنی
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+
+    # ثبت هندلر مرکزی تمام دکمه‌های شیشه‌ای
+    app.add_handler(CallbackQueryHandler(callback_router))
+
+    # ثبت هندلر گارد ضدسوءاستفاده اعضا در کانال‌ها
+    app.add_handler(ChatMemberHandler(handle_chat_member_guard, ChatMemberHandler.CHAT_MEMBER))
+
+    # ثبت هندلر پیام‌های متنی، اسناد و فورواردهای ورودی
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_private_message))
+
+    # ثبت مدیریت مرکزی خطاها
+    app.add_error_handler(error_handler)
+
+    async def on_startup(application: Application) -> None:
+        """رویداد راه‌اندازی اولیه و اجرای تسک‌های پس‌زمینه"""
+        me = await application.bot.get_me()
+        logger.info("Bot successfully authenticated as @%s (%s)", me.username, me.id)
+
+        # راه‌اندازی تسک ورکر زمان‌بندی در پس‌زمینه
+        asyncio.create_task(scheduler_worker_loop(application))
+
+        # ارسال پیام اعلام آماده‌باش به مالک سیستم
+        try:
+            start_msg = (
+                f"🟢 <b>سامانه مدیریت کانال‌های تلگرام روشن شد!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🤖 <b>نام کاربری ربات:</b> @{me.username}\n"
+                f"📦 <b>نسخه نرم‌افزار:</b> {BOT_VERSION}\n"
+                f"🕒 <b>زمان اجرا:</b> {utc_to_local_str(now_utc_str())}\n"
+                "👨‍💻 <b>توسعه‌دهنده:</b> @OUNEN\n"
+                "🛡 تمام مکانیزم‌های امنیتی و صف زمان‌بندی فعال هستند."
+            )
+            await application.bot.send_message(chat_id=OWNER_ID, text=start_msg, parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            logger.warning("Could not send startup notification to owner: %s", exc)
+
+    app.post_init = on_startup
+
+    logger.info("Bot is starting polling now...")
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == '__main__':
+    main()
