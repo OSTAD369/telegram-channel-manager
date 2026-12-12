@@ -104,7 +104,13 @@
 - `requirements.txt` و `.env.example`: وابستگی‌ها و نمونه تنظیمات خالی.
 - `tests/`: تست‌های محلی گردش ساخت، تأیید و انتشار پست.
 - `scripts/build_download.py`: ساخت بسته با `python scripts/build_download.py`؛ خروجی در `dist/telegram-channel-manager.zip`.
-- `experimental/v5/`: اجزای آزمایشی نسخه ۵؛ این بخش مسیر نصب نسخه منتشرشده نیست.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8ca5c0846d5de45c2c19b4efbb92a440752f37919bfd21db773bdb2501d7b65f -->
+
+- `experimental/v5/`: اجزای آزمایشی نسخه ۵، از جمله تقویم تحریریه، تکرار انتشار، هم‌رسانی و اتصال هوش مصنوعی. این اجزا در نسخه ۴.۰.۱ قابل استفاده نیستند.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ساخته‌شده توسط [OSTAD369](https://github.com/OSTAD369) · [@OUNEN](https://t.me/OUNEN)
 
